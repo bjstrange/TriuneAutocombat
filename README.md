@@ -189,6 +189,10 @@ A plugin is one Lua file in `lua/tac/` that returns a table with an `id`, a `nam
 
 ## Version
 
-Current version: **3.5-dev.93**
+Current version: **3.5-dev.94**
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
+
+### Pet buff observation (3.5-dev.94)
+
+Group + Pets keeps positive pet-buff observations independently of cast history for up to 60 seconds. Visible buffs are not refreshed based on potentially nonstandard Project Triune pet timers. Verified missing buffs can still be cast. Optional MQ2Pets v1.1 development source exposes `PetBuffs[spawnID].Buff[spellID]` and lets BoxNet share owner observations between upgraded boxes. Install the matching `tac/boxnet.lua` with the core; compile MQ2Pets separately against your client SDK. Without the new plugin, Triune retains local observations as a fallback.
