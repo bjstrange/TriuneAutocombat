@@ -2,6 +2,7 @@
 
 ## 2027-01-01
 
+- **3.5-dev.92 — verify ordered group buff recipients.** Fix repeated Spirit of the Leopard casts on another group member using Group, then Me or Me, then Group. Check fresh cached effects by exact spell ID/name and prefer positive recipient observations over negative BoxNet snapshots. Treat unavailable duration or unknown buff state conservatively, and recheck the selected recipient before sending the cast. Preserve configured refresh thresholds, self/pet paths and manual rebuff overrides. Lua syntax check and 12 simulated buff-status tests passed; live game verification pending.
 - **3.5-dev.91 — prevent unnecessary buff recasts.** Fix the shared missing-buff and final gem-cast checks after Spirit of the Leopard was repeatedly cast with the matching active spell (ID 6735) and substantial duration remaining.
   - Resolve the class-qualified configured spell and use the actual memorized spell name for the final check.
   - Verify the buff's identity before using its remaining duration. Do not depend on positive spell-duration metadata for Missing Buff checks.
