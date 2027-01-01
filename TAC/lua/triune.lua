@@ -35,7 +35,7 @@ local mq                = require('mq')
 local ImGui             = require('ImGui')
 local scriptDir         = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "./"
 package.path            = scriptDir .. "?.lua;" .. package.path
-local VERSION           = '3.5-dev.91'
+local VERSION           = '3.5-dev.92'
 local open              = true
 -- Shared Begin wrapper for core and plugins using core.ImGui. Keep the
 -- original module untouched so unrelated Lua windows are not affected.
@@ -20389,14 +20389,14 @@ function runtime.cachedGroupBuffs(targetId)
     local buffs, cacheFresh = {}, count > 0
     for i = 1, count do
         local b = nil
-        pcall(function() b = s.Buff(i) end)
+        pcall(function() b = s.CachedBuff('*' .. i) end)
         local valid = false
         pcall(function()
             local value = b and b()
             valid = value ~= nil and value ~= false and value ~= '' and value ~= 'NULL'
         end)
         if not valid then
-            pcall(function() b = s.CachedBuff('*' .. i) end)
+            pcall(function() b = s.Buff(i) end)
             pcall(function()
                 local value = b and b()
                 valid = value ~= nil and value ~= false and value ~= '' and value ~= 'NULL'
@@ -20412,49 +20412,109 @@ function runtime.cachedGroupBuffs(targetId)
     return buffs
 end
 
+-- Group members expose cachedbuff records, not Me.Buff records. Check a
+-- fresh exact spell ID/name directly before trusting a possibly incomplete list.
 function runtime.groupBuffStatus(targetId, name, minSec)
-    if not name or name == '' or name == 'NULL' then return nil end
+    if not name or name == '' or name == 'NULL' or not targetId or targetId <= 0 then return nil end
     minSec = tonumber(minSec) or 0
     local function matches(buffName)
-        return buffName == name or (type(buffName) == 'string' and
-            (buffName:lower() == name:lower() or isGemMatching(buffName, name)))
+        return type(buffName) == 'string' and (buffName:lower() == name:lower() or isGemMatching(buffName, name))
     end
+    local sid = 0
+    pcall(function() sid = tonumber(mq.TLO.Spell(name).ID()) or 0 end)
+    local function recordMatches(b)
+        if not b then return false end
+        if runtime.effectMatches(b, name) then return true end
+        local eid = 0
+        pcall(function() eid = tonumber(b.SpellID()) or 0 end)
+        if sid > 0 and eid > 0 then return sid == eid end
+        local n
+        pcall(function() n = b.Name() end)
+        return matches(n)
+    end
+    local obj = mq.TLO.Spawn(targetId)
+    local targeted = false
+    pcall(function()
+        targeted = mq.TLO.Target.ID() == targetId and mq.TLO.Target.BuffsPopulated() == true
+    end)
+    if targeted then obj = mq.TLO.Target end
+    local function remaining(b)
+        local seconds = -1
+        -- Spawn/Target.BuffDuration is a timestamp; cachedbuff.Duration may
+        -- instead be an integer with client-dependent units. Never treat it
+        -- as seconds or interpret an unavailable duration as expiration.
+        pcall(function() seconds = tonumber(obj.BuffDuration(name).TotalSeconds()) or -1 end)
+        if seconds <= 0 then
+            pcall(function() seconds = tonumber(b.Duration.TotalSeconds()) or -1 end)
+        end
+        return seconds
+    end
+    local function active(b)
+        local seconds = remaining(b)
+        -- A matching visible effect with no trustworthy positive timer is
+        -- still present. Recheck next pass rather than continuously recast.
+        return minSec <= 0 or seconds <= 0 or seconds > minSec
+    end
+    local localStatus = nil
+    local function checkDirect(b)
+        if not recordMatches(b) then return end
+        local fresh = targeted
+        if not fresh then
+            local age
+            pcall(function() age = tonumber(b.Staleness.TotalSeconds()) end)
+            fresh = age ~= nil and age >= 0 and age < 3
+        end
+        if fresh then localStatus = active(b) end
+    end
+    if sid > 0 then pcall(function() checkDirect(obj.CachedBuff(tostring(sid))) end) end
+    if localStatus == nil then pcall(function() checkDirect(obj.CachedBuff(name)) end) end
+    if localStatus == nil then pcall(function() checkDirect(obj.Buff(name)) end) end
+    if localStatus == true then return true end
+
+    local buffs = runtime.cachedGroupBuffs(targetId)
+    if buffs then
+        local complete = true
+        for _, b in ipairs(buffs) do
+            if recordMatches(b) then
+                if active(b) then return true end
+                localStatus = false
+            else
+                local n
+                pcall(function() n = b.Name() end)
+                if not n or n == '' or n == 'NULL' then complete = false end
+            end
+        end
+        if complete and localStatus == nil then localStatus = false end
+    end
+
+    -- A positive fresh local observation wins over a negative peer report.
+    -- Conversely a fresh peer reporting an active effect can protect against
+    -- a stale/incomplete local cached list.
     local bn = runtime.boxnetApi()
     if bn and type(bn.peerBuffs) == 'function' then
-        local peerName = nil
+        local peerName
         pcall(function() peerName = mq.TLO.Spawn(targetId).CleanName() end)
         local ok, reported, age = pcall(bn.peerBuffs, peerName, runtime.BOXNET_FRESH_SEC or 3.0)
         if ok and type(reported) == 'table' and type(age) == 'number' and age >= 0 and age < math.huge then
             for _, b in ipairs(reported) do
                 if matches(b.name) then
-                    local remaining = math.max(0, b.duration - age)
-                    if minSec > 0 then
-                        if remaining > minSec then return true end
-                    elseif b.duration == 0 or remaining > 0 then
-                        return true
-                    end
+                    local dur = tonumber(b.duration)
+                    if not dur or dur <= 0 or math.max(0, dur - age) > minSec then return true end
                 end
             end
             return false
         end
     end
-    local buffs = runtime.cachedGroupBuffs(targetId)
-    if not buffs then return nil end
-    for _, b in ipairs(buffs) do
-        local buffName = nil
-        pcall(function() buffName = b.Name() end)
-        if not buffName or buffName == '' then
-            pcall(function() buffName = b.Spell.Name() end)
-        end
-        if not buffName or buffName == '' then return nil end
-        if matches(buffName) then
-            local remaining = -1
-            pcall(function() remaining = tonumber(b.Duration.TotalSeconds()) or -1 end)
-            if minSec > 0 and remaining >= 0 then return remaining > minSec end
-            return true
-        end
-    end
-    return false
+    return localStatus
+end
+
+-- The ordered group selectors must distinguish unknown recipient buff state
+-- from a verified missing effect. Pets retain their separate buff logic.
+function runtime.isOrderedGroupBuffRecipient(targetId, token)
+    local b = baseTok(token)
+    if b ~= 'Me, then Group' and b ~= 'Group, then Me' and b ~= 'Group + Pets' then return false end
+    if not targetId or targetId <= 0 or targetId == mq.TLO.Me.ID() then return false end
+    return b ~= 'Group + Pets' or not isAnyPet(targetId)
 end
 
 function runtime.cachedAfflictionStatus(targetId, kind)
@@ -20558,12 +20618,12 @@ function runtime.groupCureNeedsProbe(targetId, when, name, entry)
         if targetId == selfId then return false end
         if entry and baseTok(entry.target) == 'Group + Pets' and isAnyPet(targetId) then return false end
         local sp = runtime.actionSpell(name, entry)
-        local single, effect = false, name
+        local beneficial, effect = false, name
         pcall(function()
-            single = sp.Beneficial() == true and tostring(sp.TargetType() or ''):lower() == 'single'
-            effect = sp.Name()
+            beneficial = sp.Beneficial() == true
+            effect = sp.Name() or name
         end)
-        return single and runtime.groupBuffStatus(targetId, effect) == nil
+        return beneficial and runtime.groupBuffStatus(targetId, effect) == nil
     end
     local kind = type(when) == 'string' and when:match('^has (.+)$')
     if not AFFLICTION_MEMBERS[kind] and kind ~= 'Poison/Disease' then return false end
@@ -21547,7 +21607,13 @@ function runtime.singleConditionMet(when, pct, spellName, targetId, cls, token, 
         -- HoTs refresh with five seconds left rather than the global
         -- long-duration buff threshold (usually 45 seconds).
         if hot then minSec = 5 elseif cls == 'Brd' then minSec = 0 end
-        local active = buffActive(targetId, effectName, minSec)
+        local active
+        if runtime.isOrderedGroupBuffRecipient(targetId, token) then
+            active = runtime.groupBuffStatus(targetId, effectName, minSec)
+            if active == nil then return false end -- inspect before casting
+        else
+            active = buffActive(targetId, effectName, minSec)
+        end
         -- Emulator buff/song TLOs may not expose this effect. After a cast,
         -- use its expected duration as a fallback rather than recasting nonstop.
         if hot and not active then
@@ -21812,6 +21878,49 @@ function runtime.castGem(i, g, id)
         and castThroughHostileTarget(selfCast, hostileTarget, runtime.isRedirectableHeal(g.spell, g, sp)))
     local needsTarget = (orig ~= id) and not keepHostile
     if needsTarget and not runtime.setTarget(id, g.when == 'ally is Dead') then return false end
+
+    local missingBuff = (g.when == 'missing buff' and g.trigger_join ~= 'Or')
+        or (g.trigger_join == 'And' and g.when2 == 'missing buff')
+    if missingBuff and not g.manual_rebuff and not g.recast_dot and not bardKeepSinging(g)
+        and runtime.isOrderedGroupBuffRecipient(id, g.target) then
+        local effectName = sp.Name() or g.spell
+        local minSec = (not isCombat() and tonumber(ctrl.buff_refresh_sec)) or 0
+        if ctrl.hot_refresh_early and g.cls ~= 'Brd' and runtime.isMaintainableHoT(effectName, g) then
+            minSec = 5
+        elseif g.cls == 'Brd' then
+            minSec = 0
+        end
+        local populated
+        if mq.TLO.Target.ID() == id then
+            pcall(function() populated = mq.TLO.Target.BuffsPopulated() end)
+            if populated == false then
+                mq.delay(500, function()
+                    return mq.TLO.Target.ID() ~= id or mq.TLO.Target.BuffsPopulated() == true
+                end)
+                pcall(function() populated = mq.TLO.Target.BuffsPopulated() end)
+            end
+        end
+        local verified = mq.TLO.Target.ID() == id and populated ~= false
+        if verified and populated == true then
+            runtime.groupCureObserved = runtime.groupCureObserved or {}
+            runtime.groupCureObserved[id] = os.clock()
+        end
+        local active = runtime.groupBuffStatus(id, effectName, minSec)
+        if not verified or active ~= false then
+            if ctrl.debug_mode then
+                runtime.groupBuffDiagAt = runtime.groupBuffDiagAt or {}
+                local diagKey = tostring(id) .. ':' .. effectName
+                local now = os.clock()
+                if now - (runtime.groupBuffDiagAt[diagKey] or -100) > 5 then
+                    runtime.groupBuffDiagAt[diagKey] = now
+                    print(string.format('[Triune buff] Skip %s on #%d: %s (refresh=%ds)',
+                        effectName, id, active == true and 'already active' or 'recipient not verified', minSec))
+                end
+            end
+            runtime.abortPendingCast(orig, id, keepHostile)
+            return false
+        end
+    end
 
     local pauseAttack = isFD and wasAttacking
     if pauseAttack then
