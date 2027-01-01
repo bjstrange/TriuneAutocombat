@@ -19,6 +19,8 @@
 
 - **3.5-dev.97: Stop repeated Hunt acquisition of distant XTargets.** Apply the same XTarget chase limit to the ordinary roaming and closer-target scans and to the retained Hunt target. A distant XTarget can no longer be cleared and immediately reselected through the fallback scan, while ordinary NPCs remain eligible. Add regression coverage for the reported 264-unit case and range/setting changes.
 
+- **3.5-dev.98: Recover missed Puller pet attack orders and correct pet telemetry.** Send native primary-pet and multiclass attack commands; retry observable idle/wrong-target pets at five-second intervals and allow up to two slower retries for unobservable pets. Preserve hold and casting gates, clear stale orders on disengage/zone, and distinguish observed pet targets from unconfirmed orders in the UI.
+
 ---
 
 ## 2026-12-31

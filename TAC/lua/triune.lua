@@ -35,7 +35,7 @@ local mq                = require('mq')
 local ImGui             = require('ImGui')
 local scriptDir         = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "./"
 package.path            = scriptDir .. "?.lua;" .. package.path
-local VERSION           = '3.5-dev.97'
+local VERSION           = '3.5-dev.98'
 local open              = true
 -- Shared Begin wrapper for core and plugins using core.ImGui. Keep the
 -- original module untouched so unrelated Lua windows are not affected.
@@ -861,6 +861,7 @@ local petState = {
     petsCache = nil,       -- short-lived getAllMyPets() result: { at = clock, ids = {...} }
     lastCmdTargetId = 0,
     lastCmdAt = 0,
+    pullAttackOrder = nil, -- attempted order, not confirmation of pet engagement
     manualHunterHold = nil,
     petHoldActive = false, -- true when we issued /pet hold waiting for HP threshold
     holdIssuedForId = 0,   -- target ID for which a hold was issued
@@ -2516,6 +2517,49 @@ function runtime.clickieTargetContext(c)
     return c.target, 'ALL', runtime.isDetrimentalAction(name, c.target, c)
 end
 
+-- Read-only pet telemetry. Never infer an actual pet target from the last
+-- attack command, the master's target, or Following (which can be passive).
+-- nil means the client cannot observe the target; 0 means observed no hostile target.
+function runtime.observePetAttackTarget(petId, primaryId)
+    if not petId or petId <= 0 then return nil end
+    if primaryId == nil then
+        pcall(function() primaryId = tonumber(mq.TLO.Me.Pet.ID()) or 0 end)
+    end
+    local combat
+    local function readTarget(getTarget)
+        local ok, id = pcall(function()
+            local target = getTarget()
+            local tid = tonumber(target.ID())
+            if tid and tid > 0 then
+                return isSpawnAlive(tid) and isHostileTarget(tid) and tid or 0
+            end
+            return tid
+        end)
+        if ok then return id end
+    end
+    local primary = primaryId == petId
+    local id
+    if primary then
+        pcall(function()
+            local v = mq.TLO.Me.Pet.Combat()
+            if type(v) == 'boolean' then combat = v end
+        end)
+        id = readTarget(function() return mq.TLO.Me.Pet.Target end)
+        if id and id > 0 then return id, combat end
+    end
+    local targeted = false
+    pcall(function() targeted = tonumber(mq.TLO.Target.ID()) == petId end)
+    if targeted then
+        local tot = readTarget(function() return mq.TLO.Target.TargetOfTarget end)
+        if tot and tot > 0 then return tot, combat end
+    end
+    local tot = readTarget(function() return mq.TLO.Spawn(petId).TargetOfTarget end)
+    if tot and tot > 0 then return tot, combat end
+    -- A zero/missing secondary-pet ToT can just mean it is not populated.
+    if primary and (id == 0 or combat == false) then return 0, combat end
+    return nil, combat
+end
+
 local function getPetSpawnInfo(petId)
     local info = {
         id = petId or 0,
@@ -2584,95 +2628,22 @@ local function getPetSpawnInfo(petId)
             info.stunned = s.Stunned() or false
             info.levitating = s.Levitating() or false
 
-            -- Pet target resolution: general Spawn does not expose .Target in MacroQuest.
-            -- Check Me.Pet.Target, Me.Pet.Following, TargetOfTarget, and combat command state.
             local myPetId = 0
             pcall(function() myPetId = mq.TLO.Me.Pet.ID() or 0 end)
-
-            local t = nil
-            -- 1. Primary pet target from Me.Pet.Target
-            if myPetId > 0 and myPetId == petId then
+            local observedId, combat = runtime.observePetAttackTarget(petId, myPetId)
+            info.targetKnown = observedId ~= nil
+            info.inCombat = combat
+            if observedId and observedId > 0 then
                 pcall(function()
-                    local pt = mq.TLO.Me.Pet.Target
-                    if pt and pt() and (pt.ID() or 0) > 0 then
-                        t = pt
-                    end
+                    local t = mq.TLO.Spawn(observedId)
+                    info.targetName = t.CleanName() or 'Target'
+                    info.targetHpPct = t.PctHPs() or 0
+                    info.targetDist = t.Distance() or 0
+                    info.targetId = observedId
                 end)
-                if not t then
-                    pcall(function()
-                        local pf = mq.TLO.Me.Pet.Following
-                        if pf and pf() and (pf.ID() or 0) > 0 and pf.Type() == 'NPC' then
-                            t = pf
-                        end
-                    end)
-                end
-            end
-
-            -- 2. If this pet is currently targeted by player, check Target.TargetOfTarget
-            if not t then
-                pcall(function()
-                    local curTargId = mq.TLO.Target.ID() or 0
-                    if curTargId == petId then
-                        local tot = mq.TLO.Target.TargetOfTarget
-                        if tot and tot() and (tot.ID() or 0) > 0 then
-                            t = tot
-                        end
-                    end
-                end)
-            end
-
-            -- 3. Spawn TargetOfTarget
-            if not t then
-                pcall(function()
-                    local tot = s.TargetOfTarget
-                    if tot and tot() and (tot.ID() or 0) > 0 then
-                        t = tot
-                    end
-                end)
-            end
-
-            -- 4. Fallback to active combat command target if pet was ordered to attack and hold is not active
-            if not t and petState and not petState.petHoldActive and (petState.lastCmdTargetId or 0) > 0 then
-                local cmdTid = petState.lastCmdTargetId
-                if isSpawnAlive(cmdTid) and isHostileTarget(cmdTid) then
-                    pcall(function()
-                        local ts = mq.TLO.Spawn(cmdTid)
-                        if ts and ts() and not ts.Dead() and ts.Type() ~= 'Corpse' then
-                            t = ts
-                        end
-                    end)
-                end
-            end
-
-            -- 5. Fallback: if pet is actively in combat and master has an engaged hostile NPC target
-            if not t and petState and not petState.petHoldActive then
-                pcall(function()
-                    local petInCombat = false
-                    if myPetId > 0 and myPetId == petId then
-                        petInCombat = mq.TLO.Me.Pet.Combat() or false
-                    end
-                    if petInCombat then
-                        local curTargId = mq.TLO.Target.ID() or 0
-                        if curTargId > 0 and isHostileTarget(curTargId) and isSpawnAlive(curTargId) then
-                            local ts = mq.TLO.Spawn(curTargId)
-                            if ts and ts() and not ts.Dead() and ts.Type() ~= 'Corpse' then
-                                t = ts
-                            end
-                        end
-                    end
-                end)
-            end
-
-            if t and t() and (t.ID() or 0) > 0 and not t.Dead() and t.Type() ~= 'Corpse' then
-                info.targetName = t.CleanName() or 'Target'
-                info.targetHpPct = t.PctHPs() or 0
-                info.targetDist = t.Distance() or 0
-                info.targetId = t.ID() or 0
-            else
-                info.targetName = 'None'
-                info.targetHpPct = 0
-                info.targetDist = 0
-                info.targetId = 0
+            elseif not petState.petHoldActive and (petState.lastCmdTargetId or 0) > 0
+                and isSpawnAlive(petState.lastCmdTargetId) then
+                info.orderedTargetId = petState.lastCmdTargetId
             end
 
             -- 1. Try Me.Pet buffs if this is the player's primary pet
@@ -13308,7 +13279,7 @@ function UI.drawStatusTab()
             if petState.petHoldActive then
                 accent(WARN, string.format('Pet Hold: ACTIVE (Holding until mob HP <= %d%%)', ctrl.pet_assist_at or 100))
             else
-                accent(GOOD, 'Pet Orders: Normal / Engaged')
+                accent(GOOD, 'Pet Hold: INACTIVE')
             end
 
             for _, pData in ipairs(activePets) do
@@ -13336,7 +13307,7 @@ function UI.drawStatusTab()
                         end
                     end
                 else
-                    accent(MUTED, 'Target: None')
+                    accent(MUTED, info.targetKnown and 'Target: None' or 'Target: Unknown')
                 end
 
                 local pr, pg, pb = 0.35, 0.75, 0.45
@@ -15227,7 +15198,7 @@ function UI.drawPetControlTab()
     if petState.petHoldActive then
         accent(WARN, string.format('Auto Hold: ACTIVE (Holding until target HP <= %d%%)', ctrl.pet_assist_at or 100))
     else
-        accent(GOOD, 'Auto Hold: DISENGAGED / ENGAGED')
+        accent(GOOD, 'Auto Hold: INACTIVE')
     end
 
     -- Pet Assist Slider & Auto Hold Toggle at Top
@@ -15337,12 +15308,16 @@ function UI.drawPetControlTab()
                 -- Row 1: Status badge line & action buttons
                 accent(GOLD, string.format('[%s] %s', slot.cls, info.cleanName))
                 ImGui.SameLine()
-                if info.targetName ~= 'None' and info.targetName ~= '' then
-                    accent(WARN, '[ENGAGED]')
+                if info.targetId > 0 then
+                    accent(WARN, info.inCombat == true and '[ENGAGED]' or '[TARGETING]')
                 elseif petState.petHoldActive then
                     accent(GOLD, '[HOLD]')
+                elseif info.orderedTargetId then
+                    accent(WARN, '[ORDERED / UNCONFIRMED]')
+                elseif info.targetKnown then
+                    accent(GOOD, '[IDLE]')
                 else
-                    accent(GOOD, '[ALIVE]')
+                    accent(MUTED, '[TARGET UNKNOWN]')
                 end
                 ImGui.SameLine()
                 if ImGui.SmallButton('Target##targPet' .. slot.slotNum) then
@@ -15370,7 +15345,7 @@ function UI.drawPetControlTab()
                 if info.targetName ~= 'None' and info.targetName ~= '' then
                     accent(ARC, string.format('Tgt: %s (%d%%)', info.targetName, info.targetHpPct))
                 else
-                    accent(MUTED, 'Tgt: None')
+                    accent(MUTED, info.targetKnown and 'Tgt: None' or 'Tgt: Unknown')
                 end
 
                 -- Row 3: Live HP Progress Bar
@@ -15571,10 +15546,10 @@ function UI.drawPetControlTab()
             end
 
             if pinfo.targetName ~= 'None' and pinfo.targetName ~= '' then
-                accent(WARN, string.format('Engaged Target: %s', pinfo.targetName))
+                accent(WARN, string.format('Observed Target: %s', pinfo.targetName))
                 ImGui.Text(string.format('Target HP: %d%% | Target Dist: %.1fm', pinfo.targetHpPct, pinfo.targetDist))
             else
-                accent(GOOD, 'Target: None (Idle / Following Master)')
+                accent(MUTED, pinfo.targetKnown and 'Target: None' or 'Target: Unknown (not exposed by client)')
             end
 
             ImGui.Text(string.format('Animation State: %s', pinfo.state))
@@ -23775,19 +23750,56 @@ function runtime.pullerMeleeApproach(id)
         and id > 0 and (mq.TLO.Target.ID() or 0) == id
 end
 
-function runtime.sendApproachPets(id)
-    if petState.lastCmdTargetId == id or isCastingOrStarting()
-        or isXTargetId(id) or runtime.playerHasAggro(id, true)
-        or not runtime.pullerMeleeApproach(id) or not isHostileTarget(id)
-        or not hasActivePet() then return end
-    local petId = mq.TLO.Me.Pet.ID() or 0
-    if petId > 0 and isSpawnAlive(petId) then mq.cmd('/pet attack') end
+-- Retry a missed Puller attack order without retargeting pets or mobs.
+-- Known idle/wrong-target pets retry every 5 seconds; unobservable pets get
+-- two slower fallback retries per target, not continuous /say spam.
+function runtime.sendPullerPetAttack(id)
+    if ctrl.mode ~= 'Puller' or not ctrl.running or runtime.passiveMode
+        or not id or id <= 0 or (mq.TLO.Target.ID() or 0) ~= id
+        or isCastingOrStarting() or not isHostileTarget(id) then return false end
+    local pets = getAllMyPets()
+    if #pets == 0 then return false end
+    local now = mq.gettime()
+    local order = petState.pullAttackOrder
+    local fresh = not order or order.id ~= id or petState.petHoldActive
+    local primaryId = 0
+    pcall(function() primaryId = tonumber(mq.TLO.Me.Pet.ID()) or 0 end)
+    if not fresh then
+        local elapsed = now - order.at
+        if elapsed < 5000 then return false end
+        local missing, unknown = false, false
+        for _, pid in ipairs(pets) do
+            local actual, combat = runtime.observePetAttackTarget(pid, primaryId)
+            if actual == nil then unknown = true
+            elseif actual ~= id or combat == false then missing = true end
+        end
+        if not missing then
+            if not unknown or elapsed < 10000 or order.unknownRetries >= 2 then return false end
+            order.unknownRetries = order.unknownRetries + 1
+        end
+    else
+        order = { id = id, unknownRetries = 0 }
+    end
+    -- Require the same hostile selection on the tick the commands are sent.
+    if (mq.TLO.Target.ID() or 0) ~= id then return false end
+    -- Pause/Manual can leave engine-owned greater hold enabled; release it
+    -- before re-entering Puller combat, without changing user-set stances.
+    if petState.manualHunterHold == true then setManualHunterPetHold(false) end
+    if primaryId > 0 and isSpawnAlive(primaryId) then mq.cmd('/pet attack') end
     mq.cmd('/say #petcmd attack all')
+    order.at = now
+    petState.pullAttackOrder = order
     petState.lastCmdTargetId = id
     petState.lastCmdAt = os.clock()
     petState.petHoldActive = false
     petState.holdIssuedForId = 0
-    petState.earlyPullTargetId = id
+    return true
+end
+
+function runtime.sendApproachPets(id)
+    if isXTargetId(id) or runtime.playerHasAggro(id, true)
+        or not runtime.pullerMeleeApproach(id) then return end
+    if runtime.sendPullerPetAttack(id) then petState.earlyPullTargetId = id end
 end
 
 function runtime.moveToward(id, dist, followOnly)
@@ -26853,14 +26865,7 @@ function runtime.pullerTick()
                     end
                 elseif tagStyle == 'Pet' then
                     mq.cmd(runtime.faceFastPrefix())
-                    local petId = mq.TLO.Me.Pet.ID() or 0
-                    petState.petHoldActive = false
-                    if petId > 0 and isSpawnAlive(petId) then
-                        mq.cmd('/pet attack')
-                    end
-                    if hasActivePet() then
-                        mq.cmd('/say #petcmd attack all')
-                    end
+                    runtime.sendPullerPetAttack(tid)
                     local petTgtId = 0
                     pcall(function() petTgtId = mq.TLO.Pet.Target.ID() or 0 end)
                     if isXTargetId(tid) or distToId(tid) <= 35 or (petTgtId > 0 and petTgtId == tid) then
@@ -27177,6 +27182,8 @@ runtime.fullStop = function()
     pursuit.cycleTargetIds = {}
     runtime.pullState = 'IDLE'
     runtime.pullTargetId = 0
+    petState.pullAttackOrder = nil
+    petState.earlyPullTargetId = nil
     -- drop any half-finished downtime gem swap so the next start is clean
     runtime.pendingDowntimeReady = nil
     runtime.pendingBardSong = nil
@@ -27261,6 +27268,8 @@ runtime.onZoned = function()
     petState.lastCmdTargetId = 0
     petState.lastAssistPetTargetId = nil
     petState.lastCmdAt = 0
+    petState.pullAttackOrder = nil
+    petState.earlyPullTargetId = nil
     petState.holdIssuedForId = 0
     runtime.xtForceId = 0
     runtime.xtIgnoreIds = {}
@@ -28604,15 +28613,7 @@ local function combatTick()
                 local pullStyle = ctrl.pull_style or 'Melee'
 
                 -- Pet pull: dispatch pets while navigating (don't wait for arrival)
-                if pullStyle == 'Pet' and (os.clock() - (runtime.lastPetPullAt or 0)) > 3.0 then
-                    runtime.lastPetPullAt = os.clock()
-                    petState.petHoldActive = false
-                    local petId = mq.TLO.Me.Pet.ID() or 0
-                    if petId > 0 and isSpawnAlive(petId) then mq.cmd('/pet attack') end
-                    if hasActivePet() then
-                        mq.cmd('/say #petcmd attack all')
-                    end
-                end
+                if pullStyle == 'Pet' then runtime.sendPullerPetAttack(id) end
 
                 -- For non-Melee pull styles, approach to the Engagement Distance
                 -- (capped by what the bow / pull spell can reach) for the initial
@@ -29143,7 +29144,7 @@ local function combatTick()
     -- Pet classes on this server can have multiple simultaneous pets (one per
     -- pet class in the trio) -- the standard single-pet "/pet attack" only ever
     -- addresses one of them. This server's own multi-pet extension command
-    -- handles all of them at once; fire it once per new target, not every tick.
+    -- handles all of them at once; never dispatch it every tick.
     -- "#petcmd ..." has no leading slash, so mq.cmd() can't parse it directly
     -- (confirmed: "DoCommand - Couldn't parse '#petcmd attack all'") -- routing
     -- it through /say sends the text as chat, which is the same pipe EQEMU's
@@ -29157,8 +29158,8 @@ local function combatTick()
     -- A manually-clicked target reaches haveNPC+engage on a clean, isolated
     -- tick and the single send always lands. A self-directed mode's own
     -- target (Hunter/Pet Tank's findRoamTarget) can also flip engage=true
-    -- during movement. Issue one attack command per engaged target, not
-    -- repeated periodic retries that spam the chat log.
+    -- during movement. Puller checks observable pets before retrying; other modes
+    -- issue one attack command per engaged target.
     --
     -- Advanced Pet Discipline AA / Pet Hold:
     -- "#petcmd hold all" is a toggle command.
@@ -29227,20 +29228,22 @@ local function combatTick()
             setManualHunterPetHold(false)
         end
         tid = assistMode and assistPetTargetId or (mq.TLO.Target.ID() or 0)
-        -- Send only once per target. Repeated /say commands every five seconds
-        -- spam chat and can unnecessarily reissue pet attack orders.
-        if tid ~= petState.lastCmdTargetId and not isCasting() then
+        -- Manual/Assist retain their once-per-target behavior; Puller checks
+        -- observed pet targets and retries only when needed.
+        if (ctrl.mode == 'Puller' or tid ~= petState.lastCmdTargetId) and not isCastingOrStarting() then
             local tgtHp = pctHP(tid) or 100
             -- Self-directed modes: character is leading combat directly, skip external MA aggro gate.
             -- Assist modes: require player/tank has started hitting AND HP threshold met.
             local selfDirected = (ctrl.mode == 'Manual' or ctrl.mode == 'Puller')
             local engageOk = assistMode or selfDirected
-            if focusId == tid or tgtHp <= assistThreshold then
+            if earlyPullPets or focusId == tid or tgtHp <= assistThreshold then
                 if engageOk then
                     -- Threshold met: send attack.
                     local originalId = mq.TLO.Target.ID() or 0
                     local selected = originalId == tid or (assistMode and setTarget(tid))
-                    if selected then
+                    if selected and ctrl.mode == 'Puller' then
+                        runtime.sendPullerPetAttack(tid)
+                    elseif selected then
                     mq.cmd('/say #petcmd attack all')
                     if assistMode and originalId ~= tid then
                         if originalId > 0 and isSpawnAlive(originalId) then setTarget(originalId)
@@ -29259,8 +29262,12 @@ local function combatTick()
             end
         end
     else
-        -- No active NPC target or still pulling back to camp: reset command tracking.
-        petState.lastCmdTargetId = 0
+        -- Preserve Pet-style tagging orders until the tag/handoff finishes.
+        -- Reset after a real hold/disengagement so a new fight can send again.
+        if not isHuntPetApproach then
+            petState.lastCmdTargetId = 0
+            petState.pullAttackOrder = nil
+        end
         if ctrl.mode == 'Manual' and not mq.TLO.Me.Combat() and canCommandPets then
             setManualHunterPetHold(true)
         end
@@ -30637,7 +30644,7 @@ local function triuneCommand(...)
                 if s.petId then
                     local pinfo = getPetSpawnInfo(s.petId)
                     print(string.format('  Slot %d [%s]: \ag%s\ax (Lvl %d %s, HP: %d%%, Target: %s)',
-                        s.slotNum, s.cls, pinfo.cleanName, pinfo.level, pinfo.race, pinfo.hpPct, pinfo.targetName))
+                        s.slotNum, s.cls, pinfo.cleanName, pinfo.level, pinfo.race, pinfo.hpPct, pinfo.targetKnown and pinfo.targetName or 'Unknown'))
                 else
                     print(string.format('  Slot %d [%s]: \ay%s\ax', s.slotNum, s.cls, s.isPetCls and 'Missing/Not Summoned' or 'Non-pet class'))
                 end

@@ -7255,90 +7255,8 @@ do
     local resPidAll = mockResolvePetTargetId(pets, function(pid) return true end, 0)
     assert_eq(resPidAll, 101, 'Multi-pet: all have buff returns allPets[1]')
 
-    -- Test 8: Pet Target Resolution
-    local function mockResolvePetTarget(petId, myPetId, mockPetTarget, mockPetFollowing, mockTargetTot, mockSpawnTot, petSt, isAliveFn, isHostileFn, mockSpawnMap)
-        local t = nil
-        if myPetId > 0 and myPetId == petId then
-            if mockPetTarget and (mockPetTarget.id or 0) > 0 then
-                t = mockPetTarget
-            elseif mockPetFollowing and (mockPetFollowing.id or 0) > 0 and mockPetFollowing.type == 'NPC' then
-                t = mockPetFollowing
-            end
-        end
-        if not t and mockTargetTot and (mockTargetTot.id or 0) > 0 then
-            t = mockTargetTot
-        end
-        if not t and mockSpawnTot and (mockSpawnTot.id or 0) > 0 then
-            t = mockSpawnTot
-        end
-        if not t and petSt and not petSt.petHoldActive and (petSt.lastCmdTargetId or 0) > 0 then
-            local cmdTid = petSt.lastCmdTargetId
-            if isAliveFn(cmdTid) and isHostileFn(cmdTid) then
-                local ts = mockSpawnMap and mockSpawnMap[cmdTid]
-                if ts and not ts.dead and ts.type ~= 'Corpse' then
-                    t = ts
-                end
-            end
-        end
-        if t and (t.id or 0) > 0 and not t.dead and t.type ~= 'Corpse' then
-            return {
-                targetName = t.cleanName or 'Target',
-                targetHpPct = t.pctHPs or 0,
-                targetDist = t.distance or 0,
-                targetId = t.id or 0
-            }
-        else
-            return {
-                targetName = 'None',
-                targetHpPct = 0,
-                targetDist = 0,
-                targetId = 0
-            }
-        end
-    end
+    -- Pet target observation is tested against the real functions in Suite 126.
 
-    local dummyAlive = function(id) return id and id > 0 end
-    local dummyHostile = function(id) return id and id > 0 end
-
-    -- Primary pet with Me.Pet.Target active
-    local pTargetInfo = mockResolvePetTarget(100, 100, { id = 501, cleanName = 'a fire goblin', pctHPs = 65, distance = 15.2, dead = false, type = 'NPC' }, nil, nil, nil, nil, dummyAlive, dummyHostile, nil)
-    assert_eq(pTargetInfo.targetName, 'a fire goblin', 'Me.Pet.Target name resolved')
-    assert_eq(pTargetInfo.targetHpPct, 65, 'Me.Pet.Target HP resolved')
-    assert_eq(pTargetInfo.targetId, 501, 'Me.Pet.Target ID resolved')
-
-    -- Primary pet with Me.Pet.Following fallback
-    local pFollowInfo = mockResolvePetTarget(100, 100, nil, { id = 502, cleanName = 'an orc warrior', pctHPs = 80, distance = 25.0, dead = false, type = 'NPC' }, nil, nil, nil, dummyAlive, dummyHostile, nil)
-    assert_eq(pFollowInfo.targetName, 'an orc warrior', 'Me.Pet.Following NPC resolved')
-    assert_eq(pFollowInfo.targetId, 502, 'Me.Pet.Following ID resolved')
-
-    -- Targeted pet via TargetOfTarget
-    local totInfo = mockResolvePetTarget(200, 100, nil, nil, { id = 503, cleanName = 'a giant spider', pctHPs = 42, distance = 30.0, dead = false, type = 'NPC' }, nil, nil, dummyAlive, dummyHostile, nil)
-    assert_eq(totInfo.targetName, 'a giant spider', 'Target.TargetOfTarget resolved for secondary pet')
-    assert_eq(totInfo.targetId, 503, 'Target.TargetOfTarget ID resolved')
-
-    -- Fallback via petState.lastCmdTargetId during active combat
-    local mockSpawns = {
-        [504] = { id = 504, cleanName = 'a froglok raider', pctHPs = 90, distance = 18.0, dead = false, type = 'NPC' },
-        [505] = { id = 505, cleanName = 'a dead froglok', pctHPs = 0, distance = 18.0, dead = true, type = 'Corpse' }
-    }
-    local cmdInfo = mockResolvePetTarget(100, 100, nil, nil, nil, nil, { petHoldActive = false, lastCmdTargetId = 504 }, dummyAlive, dummyHostile, mockSpawns)
-    assert_eq(cmdInfo.targetName, 'a froglok raider', 'Combat command target resolved as fallback')
-    assert_eq(cmdInfo.targetId, 504, 'Combat command target ID resolved')
-
-    -- Pet hold active suppresses lastCmdTargetId fallback
-    local holdInfo = mockResolvePetTarget(100, 100, nil, nil, nil, nil, { petHoldActive = true, lastCmdTargetId = 504 }, dummyAlive, dummyHostile, mockSpawns)
-    assert_eq(holdInfo.targetName, 'None', 'Pet hold suppresses command target fallback')
-    assert_eq(holdInfo.targetId, 0, 'Pet hold returns target ID 0')
-
-    -- Dead target / corpse rejection
-    local deadInfo = mockResolvePetTarget(100, 100, nil, nil, nil, nil, { petHoldActive = false, lastCmdTargetId = 505 }, dummyAlive, dummyHostile, mockSpawns)
-    assert_eq(deadInfo.targetName, 'None', 'Dead/Corpse target rejected and returns None')
-    assert_eq(deadInfo.targetId, 0, 'Dead/Corpse returns target ID 0')
-
-    -- Idle pet with no target
-    local idleInfo = mockResolvePetTarget(100, 100, nil, nil, nil, nil, { petHoldActive = false, lastCmdTargetId = 0 }, dummyAlive, dummyHostile, mockSpawns)
-    assert_eq(idleInfo.targetName, 'None', 'Idle pet returns Target: None')
-    assert_eq(idleInfo.targetId, 0, 'Idle pet returns target ID 0')
 end
 
 -- ============================================================================
@@ -23126,6 +23044,78 @@ do
         'Suite 125: normal roam scan applies distant XTarget rejection')
     assert_true(src:find('runtime.huntRoamRejectsXTarget(tid) or runtime.anchorRejects(tid)', 1, true) ~= nil,
         'Suite 125: selected Hunt target uses same limit')
+end
+
+-- Suite 126: Puller pet command retries and truthful pet target observation.
+do
+    print('--- Suite 126: Puller pet attack retries ---')
+    local world = { now = 1000, target = 92, primaryTarget = 0, primaryCombat = false, secondaryTarget = nil,
+        casting = false, commands = {} }
+    local function val(v) return function() return v end end
+    local R, P = {}, { lastCmdTargetId = 92, petHoldActive = false }
+    local C = { mode = 'Puller', running = true }
+    local E = { runtime = R, petState = P, ctrl = C,
+        os = {clock = function() return world.now / 1000 end},
+        isCastingOrStarting = function() return world.casting end,
+        isHostileTarget = function(id) return id == 92 or id == 93 end,
+        isSpawnAlive = function(id) return id > 0 end,
+        getAllMyPets = val({10, 11}),
+        setManualHunterPetHold = function(on) P.manualHunterHold = on; world.released = not on end,
+        mq = { gettime = function() return world.now end,
+            cmd = function(cmd) world.commands[#world.commands + 1] = cmd end,
+            TLO = {
+                Me = { Pet = { ID = val(10), Target = { ID = function() return world.primaryTarget end },
+                    Combat = function() return world.primaryCombat end } },
+                Target = { ID = function() return world.target end },
+                Spawn = function(id) return { TargetOfTarget = { ID = function()
+                    if id == 11 then return world.secondaryTarget end
+                end } } end,
+            },
+        },
+    }
+    R.observePetAttackTarget = loadFunc(src, 'observePetAttackTarget', E)
+    R.sendPullerPetAttack = loadFunc(src, 'sendPullerPetAttack', E)
+    assert_eq(R.observePetAttackTarget(10, 10), 0, 'Suite 126: idle primary is not engaged despite old order')
+    assert_nil(R.observePetAttackTarget(11, 10), 'Suite 126: secondary target unknown despite old order')
+    world.primaryTarget, world.primaryCombat = 92, true
+    assert_eq(R.observePetAttackTarget(10, 10), 92, 'Suite 126: observed primary target')
+    world.secondaryTarget = 93
+    assert_eq(R.observePetAttackTarget(11, 10), 93, 'Suite 126: observed secondary target')
+    world.primaryTarget, world.primaryCombat, world.secondaryTarget = 0, false, nil
+    world.casting = true
+    assert_eq(R.sendPullerPetAttack(92), false, 'Suite 126: casting defers attack')
+    world.casting, P.manualHunterHold = false, true
+    assert_true(R.sendPullerPetAttack(92), 'Suite 126: first order sent despite stale lastCmdTargetId')
+    assert_true(world.released, 'Suite 126: engine-owned greater hold released')
+    assert_eq(world.commands[1], '/pet attack', 'Suite 126: native primary-pet command')
+    assert_eq(world.commands[2], '/say #petcmd attack all', 'Suite 126: multiclass command')
+    world.now = 5999
+    assert_eq(R.sendPullerPetAttack(92), false, 'Suite 126: no immediate retry')
+    world.now = 6000
+    assert_true(R.sendPullerPetAttack(92), 'Suite 126: known idle primary retries after five seconds')
+    world.primaryTarget, world.primaryCombat, world.secondaryTarget = 92, true, 92
+    world.now = 11000
+    assert_eq(R.sendPullerPetAttack(92), false, 'Suite 126: both observed on target do not retry')
+    world.secondaryTarget = 93
+    assert_true(R.sendPullerPetAttack(92), 'Suite 126: wrong-target secondary retries')
+    world.secondaryTarget = nil
+    world.now = 16000
+    assert_eq(R.sendPullerPetAttack(92), false, 'Suite 126: unknown-only retry waits longer')
+    world.now = 21000
+    assert_true(R.sendPullerPetAttack(92), 'Suite 126: first unknown-only retry')
+    world.now = 31000
+    assert_true(R.sendPullerPetAttack(92), 'Suite 126: second unknown-only retry')
+    world.now = 41000
+    assert_eq(R.sendPullerPetAttack(92), false, 'Suite 126: unknown-only retry is bounded')
+    world.primaryTarget, world.primaryCombat = 0, false
+    assert_true(R.sendPullerPetAttack(92), 'Suite 126: verified idle still recovers after unknown retry cap')
+    world.target = 93
+    assert_eq(R.sendPullerPetAttack(92), false, 'Suite 126: stale selection never attacked')
+    assert_true(R.sendPullerPetAttack(93), 'Suite 126: new target immediately eligible')
+    C.running = false
+    assert_eq(R.sendPullerPetAttack(93), false, 'Suite 126: no attack while paused')
+    C.running, R.passiveMode = true, true
+    assert_eq(R.sendPullerPetAttack(93), false, 'Suite 126: no attack in Passive mode')
 end
 
 print(string.format('\n=== Results: %d passed, %d failed ===', pass, fail))
