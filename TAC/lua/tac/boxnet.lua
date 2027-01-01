@@ -266,6 +266,33 @@ local function myBuffs()
     return { schema = BUFF_SCHEMA, complete = true, count = total, entries = entries }
 end
 
+-- Optional MQ2Pets v1.1 observations. Never change target to build a report.
+local function myPetBuffs()
+    local reports, seen = {}, {}
+    if not mq.TLO.PetBuffs then return nil end
+    local function add(id)
+        id = tonumber(id)
+        if not id or id <= 0 or seen[id] or #reports >= 32 then return end
+        seen[id] = true
+        local ok, snapshot, complete = pcall(function()
+            local p = mq.TLO.PetBuffs(tostring(id))
+            return p.Snapshot(), tonumber(p.Complete()) == 1
+        end)
+        if not ok or type(snapshot) ~= 'string' then return end
+        local buffs = {}
+        for spell, duration, age in snapshot:gmatch('(%d+):(-?%d+):(%d+)') do
+            buffs[tonumber(spell)] = { duration = tonumber(duration), age = tonumber(age) }
+        end
+        reports[#reports + 1] = { id = id, complete = complete, buffs = buffs }
+    end
+    add(tlo(function() return mq.TLO.Me.Pet.ID() end, 0))
+    local count = tonumber(tlo(function() return mq.TLO.Pets.Count() end, 0)) or 0
+    for i = 1, math.min(count, 32) do
+        add(tlo(function() return mq.TLO.Pets(tostring(i)).ID() end, 0))
+    end
+    return reports
+end
+
 local function myDzInstanceKey()
     local dzName = tlo(function() return mq.TLO.DynamicZone.Name() end, '')
     if type(dzName) ~= 'string' or dzName == '' then return '' end
@@ -563,6 +590,28 @@ local function validateHeartbeat(hb)
     hb.buffs = validateBuffReport(buffs)
     if buffs ~= nil and not hb.buffs then hb.buffError = 'invalid or incomplete buff report' end
     if type(hb.buffError) ~= 'string' then hb.buffError = nil end
+    local pets = {}
+    if type(hb.petBuffs) == 'table' then
+        for i, report in ipairs(hb.petBuffs) do
+            if i > 32 then break end
+            if type(report) == 'table' and type(report.id) == 'number' and report.id > 0
+                and report.id % 1 == 0 and type(report.buffs) == 'table' then
+                local clean, count, valid = {}, 0, true
+                for spell, b in pairs(report.buffs) do
+                    if count >= 120 then valid = false; break end
+                    if type(spell) == 'number' and spell > 0 and spell % 1 == 0
+                        and type(b) == 'table' and type(b.duration) == 'number'
+                        and b.duration >= -1 and b.duration <= 604800
+                        and type(b.age) == 'number' and b.age >= 0 and b.age <= 604800 then
+                        clean[spell] = { duration = b.duration, age = b.age }
+                        count = count + 1
+                    else valid = false end
+                end
+                pets[report.id] = { buffs = clean, complete = valid and report.complete == true }
+            end
+        end
+    end
+    hb.petBuffs = next(pets) and pets or nil
     if hb.pet ~= nil and type(hb.pet) ~= 'table' then hb.pet = nil end
     return hb
 end
@@ -772,6 +821,7 @@ local function snapshot(sample)
         gameState = sample.gameState,
         buffs = sample.buffs,
         buffError = sample.buffError,
+        petBuffs = sample.gameState == 'INGAME' and myPetBuffs() or nil,
     }
     local classes = core.myClasses
     if type(classes) == 'table' then
@@ -1409,6 +1459,14 @@ function api.peerBuffs(name, maxAgeSec)
     if not p or p.hb.gameState ~= 'INGAME' or not p.hb.buffs then return nil end
     return p.hb.buffs.entries, age
 end
+-- Only accept an owner report if the local spawn agrees with the owner.
+function api.peerPetBuffs(owner, petId, maxAgeSec)
+    local p, age = usablePeer(owner, maxAgeSec)
+    if not p or p.hb.gameState ~= 'INGAME' or not p.hb.petBuffs then return nil end
+    local actual = tlo(function() return mq.TLO.Spawn(petId).Master.CleanName() end, '')
+    if lower(actual) ~= lower(owner) or not isGroupMemberCached(owner) then return nil end
+    return p.hb.petBuffs[petId], age
+end
 -- Whether a message from `sender` (the actors sender table; `payload` is
 -- the envelope when the transport gave no sender) may drive this box: the
 -- user's "accept remote commands" switch plus the allowlist. Plugins that
@@ -2028,3 +2086,4 @@ plugin.processMessage = processMessage
 plugin.isTrusted = isTrusted
 
 return plugin
+
