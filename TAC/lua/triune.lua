@@ -35,7 +35,7 @@ local mq                = require('mq')
 local ImGui             = require('ImGui')
 local scriptDir         = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "./"
 package.path            = scriptDir .. "?.lua;" .. package.path
-local VERSION           = '3.5-dev.92'
+local VERSION           = '3.5-dev.93'
 local open              = true
 -- Shared Begin wrapper for core and plugins using core.ImGui. Keep the
 -- original module untouched so unrelated Lua windows are not affected.
@@ -18651,274 +18651,139 @@ local function hasNamedBuff(spawnObj, name, isMe, minSec)
     return found
 end
 
-function runtime.recordPetBuff(petId, spellName, durSec)
+-- Keep cast history apart from the pet HUD's incomplete snapshots. The HUD
+-- cache is also cleared between fights, which must not forget a live buff.
+function runtime.petBuffKey(name)
+    local sid = 0
+    pcall(function() sid = tonumber(mq.TLO.Spell(name).ID()) or 0 end)
+    if sid > 0 then return 'id:' .. tostring(sid) end
+    return 'name:' .. tostring(name or ''):lower()
+end
+
+function runtime.recordPetBuff(petId, spellName, durSec, castMs)
     if not petId or petId <= 0 or not spellName or spellName == '' then return end
-    petState.cachedPetBuffs = petState.cachedPetBuffs or {}
-    local now = os.clock()
-    local cData = petState.cachedPetBuffs[petId] or { time = now, buffs = {}, buffDetails = {} }
-    cData.time = now
+    local duration = tonumber(durSec) or 0
+    local now = os.time()
+    local grace = math.max(3, math.ceil((tonumber(castMs) or 0) / 1000) + 3)
+    runtime.petBuffCastHistory = runtime.petBuffCastHistory or {}
+    local rec = runtime.petBuffCastHistory[petId] or {}
+    local key = runtime.petBuffKey(spellName)
+    rec[key] = { name = spellName, pendingUntil = now + grace,
+        expiresAt = now + math.max(grace, duration), durationKnown = duration > 0 }
+    runtime.petBuffCastHistory[petId] = rec
+    -- Make a cast visible in the Pets window without letting that cache
+    -- determine whether the effect is active.
+    local cData = petState.cachedPetBuffs[petId] or { buffs = {}, buffDetails = {} }
+    cData.time = os.clock()
     cData.buffs = cData.buffs or {}
     cData.buffDetails = cData.buffDetails or {}
-    local alreadyIn = false
-    for _, bn in ipairs(cData.buffs) do
-        if bn == spellName then alreadyIn = true break end
-    end
-    if not alreadyIn then
-        table.insert(cData.buffs, spellName)
-    end
-    -- One entry per buff name, stamped with its own cast time, so a recast
-    -- refreshes that buff only and every buff expires on its own clock
-    -- (cData.time is refreshed by any record and must not extend the others).
-    local rec = { name = spellName, duration = durSec or 0, at = now }
+    local detail = { name = spellName, duration = duration, at = cData.time }
     local replaced = false
     for i, d in ipairs(cData.buffDetails) do
-        if d.name == spellName then cData.buffDetails[i] = rec; replaced = true; break end
+        if d.name == spellName then cData.buffDetails[i] = detail; replaced = true; break end
     end
-    if not replaced then table.insert(cData.buffDetails, rec) end
+    if not replaced then cData.buffDetails[#cData.buffDetails + 1] = detail end
+    local seen = false
+    for _, n in ipairs(cData.buffs) do if n == spellName then seen = true; break end end
+    if not seen then cData.buffs[#cData.buffs + 1] = spellName end
     petState.cachedPetBuffs[petId] = cData
 end
 
-function runtime.isPetBuffActive(petId, name, minSec)
-    if not petId or petId == 0 then return false end
-    name = tostring(name or '')
-    if name == '' then return false end
+function runtime.forgetPetBuffCast(petId, name)
+    local records = runtime.petBuffCastHistory and runtime.petBuffCastHistory[petId]
+    if records and name then records[runtime.petBuffKey(name)] = nil end
+end
+
+-- Pet.Buff(name) returns a slot; Pet.Buff(slot) returns a name. Pet.Duration
+-- is milliseconds, unlike Spawn/Target.BuffDuration which is a timestamp.
+-- Return true/false for a matching visible effect, nil for an unknown effect.
+function runtime.primaryPetBuffStatus(name, minSec)
+    local pet = mq.TLO.Me.Pet
+    local wanted = runtime.petBuffKey(name)
+    local function matches(n)
+        if type(n) ~= 'string' or n == '' or n == 'NONE' or n == 'NULL' then return false end
+        return n:lower() == name:lower() or runtime.petBuffKey(n) == wanted or isGemMatching(n, name)
+    end
+    local function active(index)
+        local ms
+        pcall(function() ms = tonumber(pet.BuffDuration(index)()) end)
+        -- Some emulator clients briefly report zero while the icon is up.
+        -- Preserve that positive presence and do not spam the cast.
+        return minSec <= 0 or not ms or ms <= 0 or ms / 1000 > minSec
+    end
+    local slot
+    pcall(function() slot = tonumber(pet.Buff(name)()) end)
+    if slot and slot > 0 then
+        local n
+        pcall(function() n = pet.Buff(slot)() end)
+        if matches(n) then return active(slot) end
+    end
+    local scan = runtime.petBuffScanCache
+    local pid = tonumber(pet.ID()) or 0
+    if not scan or not runtime.tickSerial or scan.tick ~= runtime.tickSerial or scan.petId ~= pid then
+        scan = { tick = runtime.tickSerial, petId = pid, names = {} }
+        for i = 1, 60 do
+            pcall(function()
+                local n = pet.Buff(i)()
+                if type(n) == 'string' and n ~= '' and n ~= 'NULL' and n ~= 'NONE' then
+                    scan.names[#scan.names + 1] = { slot = i, name = n }
+                end
+            end)
+        end
+        runtime.petBuffScanCache = scan
+    end
+    for _, d in ipairs(scan.names) do
+        if matches(d.name) then return active(d.slot) end
+    end
+    return nil
+end
+
+function runtime.petBuffStatus(petId, name, minSec)
+    if not petId or petId <= 0 or not name or name == '' then return false end
     minSec = tonumber(minSec) or 0
+    local primaryId = 0
+    pcall(function() primaryId = tonumber(mq.TLO.Me.Pet.ID()) or 0 end)
+    local primary
+    if primaryId == petId then primary = runtime.primaryPetBuffStatus(name, minSec) end
+    if primary == true then return true end
+    -- Reuse the exact-ID, fresh cachedbuff path for primary, secondary and
+    -- other group members' pets. Do not query a PC peer using a pet name.
+    local observed = runtime.groupBuffStatus(petId, name, minSec, true)
+    if observed == true then return true end
 
-    local myPetId = 0
-    pcall(function() myPetId = mq.TLO.Me.Pet.ID() or 0 end)
-
-    local function isBuffNameMatch(candidateName)
-        if not candidateName or candidateName == '' or candidateName == 'NONE' then return false end
-        if candidateName == name then return true end
-        if candidateName:lower() == name:lower() then return true end
-        if isGemMatching and isGemMatching(candidateName, name) then return true end
-        if cleanSpellName and cleanSpellName(candidateName):lower() == cleanSpellName(name):lower() then return true end
+    local records = runtime.petBuffCastHistory and runtime.petBuffCastHistory[petId]
+    local key = runtime.petBuffKey(name)
+    local rec = records and records[key]
+    local now = os.time()
+    if rec and now < rec.pendingUntil then return true end
+    if primary == false or observed == false then
+        -- A fresh, complete inspection or positive near-expiry timer takes
+        -- precedence over history (including buffs dispelled early).
+        if records then records[key] = nil end
         return false
     end
-
-    -- 1. Primary pet inspection via mq.TLO.Me.Pet
-    if myPetId > 0 and petId == myPetId then
-        local found = false
-        local remSec = -1
-        -- The 30-slot walk (2 TLO calls + a closure per slot) is done once per
-        -- main-loop pass and shared by every pet-buff entry evaluated that pass.
-        local scan = runtime.petBuffScanCache
-        if not scan or not runtime.tickSerial or scan.tick ~= runtime.tickSerial or scan.petId ~= myPetId then
-            local names, details = {}, {}
-            for b = 1, 30 do
-                pcall(function()
-                    local pb = mq.TLO.Me.Pet.Buff(b)
-                    if pb then
-                        local bName = nil
-                        local pv = pb()
-                        if type(pv) == 'string' and pv ~= '' then
-                            bName = pv
-                        elseif pb.Name and pb.Name() and pb.Name() ~= '' then
-                            bName = pb.Name()
-                        end
-                        if bName and bName ~= '' and bName ~= 'NONE' then
-                            local durSec = -1
-                            local dur = mq.TLO.Me.Pet.BuffDuration(b)() or 0
-                            if type(dur) == 'number' and dur > 0 then
-                                durSec = math.floor(dur / 1000)
-                            end
-                            names[#names + 1] = bName
-                            details[#details + 1] = { slot = b, name = bName, duration = durSec }
-                        end
-                    end
-                end)
-            end
-            scan = { tick = runtime.tickSerial, petId = myPetId, names = names, details = details }
-            runtime.petBuffScanCache = scan
-        end
-        local activeBuffNames = scan.names
-        local activeBuffDetails = scan.details
-        for _, d in ipairs(activeBuffDetails) do
-            if isBuffNameMatch(d.name) then
-                found = true
-                remSec = d.duration
-                break
-            end
-        end
-
-        -- Update petState.cachedPetBuffs
-        if petState and petState.cachedPetBuffs and #activeBuffNames > 0 then
-            local nowScan = os.clock()
-            for _, d in ipairs(activeBuffDetails) do d.at = d.at or nowScan end
-            petState.cachedPetBuffs[petId] = {
-                time = nowScan,
-                buffs = activeBuffNames,
-                buffDetails = activeBuffDetails
-            }
-        end
-
-        if found then
-            if minSec > 0 and remSec >= 0 then
-                return remSec > minSec
-            end
-            return true
-        end
-
-        -- Fallback direct lookup by name
-        pcall(function()
-            local bSlot = mq.TLO.Me.Pet.Buff(name)()
-            if bSlot then
-                local sNum = tonumber(bSlot) or 0
-                if sNum > 0 or (tostring(bSlot) ~= '' and tostring(bSlot) ~= 'NONE') then
-                    found = true
-                    local dur = mq.TLO.Me.Pet.BuffDuration(name)()
-                    if dur and tonumber(dur) and tonumber(dur) > 0 then
-                        remSec = math.floor(tonumber(dur) / 1000)
-                    end
-                end
-            end
-        end)
-
-        if found then
-            if minSec > 0 and remSec >= 0 then
-                return remSec > minSec
-            end
-            return true
-        end
-
-        -- Stacking check: if beneficial spell will not stack on pet, pet already has
-        -- this buff effect or a superior non-overwritable buff
-        local stacksPet = true
-        pcall(function()
-            local sp = mq.TLO.Spell(name)
-            if sp and sp() and sp.Beneficial() and sp.StacksPet then
-                stacksPet = sp.StacksPet()
-            end
-        end)
-        if stacksPet == false then
-            return true
-        end
-
-        return false
+    if rec then
+        if now < rec.expiresAt and (minSec <= 0 or rec.expiresAt - now > minSec) then return true end
+        records[key] = nil
     end
-
-    -- 2. Target buffs if this pet is currently targeted
-    local curTargId = 0
-    pcall(function() curTargId = mq.TLO.Target.ID() or 0 end)
-    if curTargId == petId then
-        local tbc = 0
-        pcall(function() tbc = mq.TLO.Target.BuffCount() or 0 end)
-        if tbc and tbc > 0 then
-            for b = 1, math.min(tbc, 30) do
-                local foundTarg = false
-                local remSec = -1
-                pcall(function()
-                    local tb = mq.TLO.Target.Buff(b)
-                    if tb and tb() then
-                        local bName = (tb.Name and tb.Name()) or tb()
-                        if isBuffNameMatch(bName) then
-                            foundTarg = true
-                            if tb.Duration and tb.Duration.TotalSeconds then
-                                remSec = tonumber(tb.Duration.TotalSeconds()) or -1
-                            end
-                        end
-                    end
-                end)
-                if foundTarg then
-                    if minSec > 0 and remSec >= 0 then
-                        return remSec > minSec
-                    end
-                    return true
-                end
+    -- No trustworthy view: a non-stacking effect is another positive signal.
+    local stacks
+    pcall(function()
+        local sp = mq.TLO.Spell(name)
+        if sp and sp() and sp.Beneficial() then
+            if primaryId == petId then
+                stacks = sp.StacksPet()
+            elseif mq.TLO.Target.ID() == petId and mq.TLO.Target.BuffsPopulated() == true then
+                stacks = sp.StacksTarget()
             end
         end
+    end)
+    if stacks == false then return true end
+    return nil
+end
 
-        local stacksTarg = true
-        pcall(function()
-            local sp = mq.TLO.Spell(name)
-            if sp and sp() and sp.Beneficial() and sp.StacksTarget then
-                stacksTarg = sp.StacksTarget()
-            end
-        end)
-        if stacksTarg == false then
-            return true
-        end
-    end
-
-    -- 3. Spawn object cached buffs and StacksSpawn
-    local s = mq.TLO.Spawn(petId)
-    if s and s() then
-        local sbc = 0
-        pcall(function()
-            sbc = (s.CachedBuffCount and s.CachedBuffCount()) or (s.BuffCount and s.BuffCount()) or 0
-        end)
-        if sbc and sbc > 0 then
-            for b = 1, math.min(sbc, 30) do
-                local foundSpawn = false
-                local remSec = -1
-                pcall(function()
-                    local sb = s.Buff(b)
-                    if sb and sb() then
-                        local bName = (sb.Name and sb.Name()) or (sb.Spell and sb.Spell.Name and sb.Spell.Name()) or sb()
-                        if isBuffNameMatch(bName) then
-                            foundSpawn = true
-                            if sb.Duration and sb.Duration.TotalSeconds then
-                                remSec = tonumber(sb.Duration.TotalSeconds()) or -1
-                            end
-                        end
-                    end
-                end)
-                if foundSpawn then
-                    if minSec > 0 and remSec >= 0 then
-                        return remSec > minSec
-                    end
-                    return true
-                end
-            end
-        end
-
-        local stacksSpawn = true
-        pcall(function()
-            local sp = mq.TLO.Spell(name)
-            if sp and sp() and sp.Beneficial() and sp.StacksSpawn then
-                stacksSpawn = sp.StacksSpawn(petId)
-            end
-        end)
-        if stacksSpawn == false then
-            return true
-        end
-    end
-
-    -- 4. Check petState.cachedPetBuffs
-    if petState and petState.cachedPetBuffs and petState.cachedPetBuffs[petId] then
-        local cData = petState.cachedPetBuffs[petId]
-        local nowC = os.clock()
-        local elapsed = nowC - (cData.time or 0)
-        if elapsed < 300 then
-            -- Each detail expires on its own stamp (d.at; older records fall
-            -- back to the record time): past its duration, or 300 s when the
-            -- duration is unknown, the entry no longer counts as active.
-            local hasDetails = cData.buffDetails and #cData.buffDetails > 0
-            if hasDetails then
-                for _, d in ipairs(cData.buffDetails) do
-                    if isBuffNameMatch(d.name) then
-                        local dur = tonumber(d.duration) or 0
-                        local age = nowC - (d.at or cData.time or 0)
-                        local remSec = dur - age
-                        if (dur > 0 and remSec > 0) or (dur <= 0 and age < 300) then
-                            if minSec > 0 and dur > 0 then
-                                return remSec > minSec
-                            end
-                            return true
-                        end
-                    end
-                end
-            elseif cData.buffs then
-                for _, bName in ipairs(cData.buffs) do
-                    if isBuffNameMatch(bName) then
-                        return true
-                    end
-                end
-            end
-        end
-    end
-
-    return false
+function runtime.isPetBuffActive(petId, name, minSec)
+    return runtime.petBuffStatus(petId, name, minSec) == true
 end
 
 -- Suppression is checked independently of normal buff refresh thresholds.
@@ -20414,7 +20279,7 @@ end
 
 -- Group members expose cachedbuff records, not Me.Buff records. Check a
 -- fresh exact spell ID/name directly before trusting a possibly incomplete list.
-function runtime.groupBuffStatus(targetId, name, minSec)
+function runtime.groupBuffStatus(targetId, name, minSec, skipPeer)
     if not name or name == '' or name == 'NULL' or not targetId or targetId <= 0 then return nil end
     minSec = tonumber(minSec) or 0
     local function matches(buffName)
@@ -20490,7 +20355,7 @@ function runtime.groupBuffStatus(targetId, name, minSec)
     -- A positive fresh local observation wins over a negative peer report.
     -- Conversely a fresh peer reporting an active effect can protect against
     -- a stale/incomplete local cached list.
-    local bn = runtime.boxnetApi()
+    local bn = not skipPeer and runtime.boxnetApi() or nil
     if bn and type(bn.peerBuffs) == 'function' then
         local peerName
         pcall(function() peerName = mq.TLO.Spawn(targetId).CleanName() end)
@@ -21730,6 +21595,13 @@ end
 -- Spell Fail-Count & Lockout System (Target-aware, categorized failure policies)
 -- ============================================================================
 local function onFailureEvent(reason, evSpell, evTarget)
+    local target = evTarget or castTracker.activeTargetId
+    local spell = evSpell or castTracker.activeSpell
+    if not target and os.clock() - (castTracker.lastEndAt or -100) <= 1.5 then
+        target = castTracker.lastTargetId
+        spell = spell or castTracker.lastSpell
+    end
+    if target and spell then runtime.forgetPetBuffCast(target, spell) end
     runtime.noteMezResult(evSpell or castTracker.activeSpell or castTracker.lastSpell, evTarget or castTracker.activeTargetId or castTracker.lastTargetId, 'failed: ' .. tostring(reason))
     local failedId = tonumber(evTarget or castTracker.activeTargetId or castTracker.lastTargetId) or 0
     if runtime.mezLandedAnnouncements then runtime.mezLandedAnnouncements[failedId] = nil end
@@ -21881,8 +21753,12 @@ function runtime.castGem(i, g, id)
 
     local missingBuff = (g.when == 'missing buff' and g.trigger_join ~= 'Or')
         or (g.trigger_join == 'And' and g.when2 == 'missing buff')
+    local petRecipient = false
+    if missingBuff and id and id > 0 and id ~= mq.TLO.Me.ID() then
+        petRecipient = isSpawnMyPet(id) or isAnyPet(id)
+    end
     if missingBuff and not g.manual_rebuff and not g.recast_dot and not bardKeepSinging(g)
-        and runtime.isOrderedGroupBuffRecipient(id, g.target) then
+        and (petRecipient or runtime.isOrderedGroupBuffRecipient(id, g.target)) then
         local effectName = sp.Name() or g.spell
         local minSec = (not isCombat() and tonumber(ctrl.buff_refresh_sec)) or 0
         if ctrl.hot_refresh_early and g.cls ~= 'Brd' and runtime.isMaintainableHoT(effectName, g) then
@@ -21905,8 +21781,18 @@ function runtime.castGem(i, g, id)
             runtime.groupCureObserved = runtime.groupCureObserved or {}
             runtime.groupCureObserved[id] = os.clock()
         end
-        local active = runtime.groupBuffStatus(id, effectName, minSec)
-        if not verified or active ~= false then
+        local active
+        if petRecipient then
+            runtime.petBuffScanCache = nil -- repeat live observation after selection
+            active = runtime.petBuffStatus(id, effectName, minSec)
+            -- Some pets cannot populate Target.Buffs even after targeting.
+            -- Permit one attempt on unknown data; its per-pet history then
+            -- prevents repeated casts while the effect should still be up.
+            verified = mq.TLO.Target.ID() == id
+        else
+            active = runtime.groupBuffStatus(id, effectName, minSec)
+        end
+        if not verified or active == true or (not petRecipient and active == nil) then
             if ctrl.debug_mode then
                 runtime.groupBuffDiagAt = runtime.groupBuffDiagAt or {}
                 local diagKey = tostring(id) .. ':' .. effectName
@@ -22010,7 +21896,11 @@ function runtime.castGem(i, g, id)
             local bene = false
             pcall(function() bene = sp.Beneficial() end)
             if bene then
-                runtime.recordPetBuff(id, g.spell, durSec)
+                local actualName, actualDuration, castMs = g.spell, durSec, 0
+                pcall(function() actualName = sp.Name() or g.spell end)
+                pcall(function() actualDuration = tonumber(sp.Duration.TotalSeconds()) or durSec end)
+                pcall(function() castMs = tonumber(sp.CastTime()) or 0 end)
+                runtime.recordPetBuff(id, actualName, actualDuration, castMs)
             end
         end
     end
@@ -22746,7 +22636,7 @@ runtime.useClickie = function(c, id)
             bene = sp.Beneficial() == true
         end)
         -- detrimental clickies on a pet target were being cached as pet buffs
-        if bene then runtime.recordPetBuff(id, cSpell, durSec) end
+        if bene then runtime.recordPetBuff(id, effectName, durSec, castMs) end
     end
 
     if orig ~= id and not keepHostile then
@@ -27222,6 +27112,9 @@ runtime.onZoned = function()
     runtime.discExpires = {}
     runtime.discCooldown = {}
     petState.myPets = {}
+    runtime.petBuffCastHistory = {}
+    runtime.petBuffScanCache = nil
+    petState.cachedPetBuffs = {}
     petState.summonPending = nil
     petState.summonBlockedUntil = {}
     petState.petsCache = nil
@@ -31817,6 +31710,19 @@ local function runMainLoop()
             if petState.cachedPetBuffs then
                 for id, rec in pairs(petState.cachedPetBuffs) do
                     if type(rec) ~= 'table' or (nowHk - (rec.time or 0)) > 300 then petState.cachedPetBuffs[id] = nil end
+                end
+            end
+            if runtime.petBuffCastHistory then
+                local wallNow = os.time()
+                for id, records in pairs(runtime.petBuffCastHistory) do
+                    if not isSpawnAlive(id) then
+                        runtime.petBuffCastHistory[id] = nil
+                    else
+                        for k, rec in pairs(records) do
+                            if wallNow >= rec.expiresAt then records[k] = nil end
+                        end
+                        if not next(records) then runtime.petBuffCastHistory[id] = nil end
+                    end
                 end
             end
             if runtime.pathExistsCache then
