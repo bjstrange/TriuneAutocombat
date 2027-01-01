@@ -1,10 +1,49 @@
 # Triune AutoCombat Change Log
 
+## 2027-01-01
+
+- **3.5-dev.91 — prevent unnecessary buff recasts.** Fix the shared missing-buff and final gem-cast checks after Spirit of the Leopard was repeatedly cast with the matching active spell (ID 6735) and substantial duration remaining.
+  - Resolve the class-qualified configured spell and use the actual memorized spell name for the final check.
+  - Verify the buff's identity before using its remaining duration. Do not depend on positive spell-duration metadata for Missing Buff checks.
+  - Apply the configured downtime refresh threshold, retain the special HoT and bard thresholds, and preserve explicit manual rebuffs, continuous bard singing and DoT handling.
+  - The specific in-game regression still needs confirmation.
+- Establish the GitHub `dev` branch as the home for development builds. Commit the complete user-approved 3.5-dev.91 core there; leave the stable 3.6.1 core on `main`.
+
+---
+
+## 2026-12-31
+
+- **3.5-dev.90 — tighten the melee pull handoff.** Start `/stick` at 25 units rather than 100 when the target is visible, while retaining the configured melee-distance exception. Send pets at the transition and keep Stick active if a roaming target moves outside 25 units.
+- **3.5-dev.89 — pursue visible melee pull targets with Stick.** In Puller Hunt and Camp using melee pulls, hand off from `/nav` to `/stick` within 100 visible units even before aggro. Immediately send available pets and prevent the normal pet-hold logic from cancelling that pull. Continue navigation while line of sight is blocked; spell, ranged and pet pull styles are unchanged. The 100-unit initial threshold is superseded by .90.
+
+---
+
+## 2026-12-30
+
+- **3.5-dev.88 — focus announcements.** Use the same Announce TaC Messages setting and configured announcement channel as Passive and Adds for explicit focus commands. Include the focused enemy's name and ID; automatic release on death stays local.
+- **3.5-dev.87 — explicit Assist focus target.** Add `/ac focus ID|NAME`, `/ac focus` to display the current focus, and `/ac focus off` to clear it. `/ac switchtarget` clears focus and returns to the Main Assist's target.
+  - While focused, ignore Main Assist target changes and Prioritize Adds, bypass assist HP thresholds, and direct pets to the focused enemy.
+  - Retain focus until the enemy dies or despawns, or until explicitly changed/cleared. Preserve the selected combat distance and no-melee behavior.
+- **3.5-dev.86 — preserve Manual mode targeting.** Give the player's selected target priority; cancel stale target restoration, avoid aggro/obstruction-driven deselection and offensive retargeting, and preserve new manual selections after temporary friendly casts. Acquire an XTarget only when no target is selected.
+- **3.5-dev.85 — class-aware pet summon clickies.** Recognize Orb of Mastery / Manifest Elements as a Magician pet summon; support a pet-class selector (including Auto) for missing-pet clickies. Track the correct class's pet through summoning, recovery and puller coordination rather than relying on the single primary-pet slot.
+- **3.5-dev.84 — hold pulling until rebuff/pet summoning completes.** Extend the puller hold through the actual cast and pet confirmation with retries for up to eight seconds.
+- **3.5-dev.83 — shared-gem recast handling.** Remove the Whole Group target option. Wait for dynamic recast readiness only on shared slots; preserve the existing six-second single-slot behavior.
+- **3.5-dev.82 — manual gem and Keep controls.** Add the Keep checkbox for spells in shared slots and a Manual casting target. Memorize Manual gems normally without ever automatically casting them; preserve the settings in the loadout.
+- **3.5-dev.81 — exact class-specific spell resolution.** Preserve class suffixes such as SHD/NEC, distinguish otherwise identical class variants, memorize the exact spell ID and verify the memorized gem before casting.
+
+> Development history is reconstructed from the available versioned change notes and the .91 source; separate 3.6-dev and 3.6.2 work is not included. Earlier changes are retained in the existing dated history below. Individual 3.5-dev.01–.79 mappings were not recovered, so no speculative version assignments have been added.
+
+---
+
+
 
 ## 2026-11-28
 - Fixed the script ending ("attempt to call field 'X'") on the first mouse click with the group window open on older MacroQuest builds. On those builds the group window FG buttons turn themselves off and say so once in chat.
 
 ## 2026-11-27
+
+- **3.5-dev.80 — development baseline.** Renumber the validated v3.80 core to 3.5-dev.80 without changing its behavior. Keep the preceding consolidated development notes under their original dates; exact .01–.79 mappings are not available.
+
 Combat and targeting
 - Improved Assist Chase navigation and melee positioning.
 - Uses /stick when within range and line of sight, otherwise uses /nav.
