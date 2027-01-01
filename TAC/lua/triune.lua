@@ -35,7 +35,7 @@ local mq                = require('mq')
 local ImGui             = require('ImGui')
 local scriptDir         = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "./"
 package.path            = scriptDir .. "?.lua;" .. package.path
-local VERSION           = '3.5-dev.95'
+local VERSION           = '3.5-dev.96'
 local open              = true
 -- Shared Begin wrapper for core and plugins using core.ImGui. Keep the
 -- original module untouched so unrelated Lua windows are not affected.
@@ -18867,13 +18867,16 @@ function runtime.petBuffStatus(petId, name, minSec)
         end)
     end
     if positive then return true end
+    -- An untargeted complete/negative snapshot has no per-effect timestamp
+    -- for the absence. It must not erase a still-fresh positive observation:
+    -- otherwise the same pet is selected, found buffed, and selected again.
+    -- A populated target showing verified absence already returned above.
+    if (observations[key] or 0) > now then return true end
+    observations[key] = nil
     if confirmedMissing then
-        observations[key] = nil
         if records then records[key] = nil end
         return false
     end
-    if (observations[key] or 0) > now then return true end
-    observations[key] = nil
     if observed == false then
         if records then records[key] = nil end
         return false
@@ -18967,7 +18970,8 @@ local function buffActive(id, name, minSec)
     -- isSpawnMyPet/isAnyPet classification (Spawn + Master + Owner reads) is
     -- memoized per pass per id: buffActive runs per 'missing buff' entry per
     -- tick and again inside castGem.
-    local isPetId = false
+    local isPetId = runtime.groupPetBuffIds and runtime.groupPetBuffIds.tick == runtime.tickSerial
+        and runtime.groupPetBuffIds.ids[id] == true or false
     for _, petId in pairs(petState.myPets) do
         if petId == id then isPetId = true; break end
     end
@@ -20493,7 +20497,9 @@ function runtime.isOrderedGroupBuffRecipient(targetId, token)
     local b = baseTok(token)
     if b ~= 'Me, then Group' and b ~= 'Group, then Me' and b ~= 'Group + Pets' then return false end
     if not targetId or targetId <= 0 or targetId == mq.TLO.Me.ID() then return false end
-    return b ~= 'Group + Pets' or not isAnyPet(targetId)
+    local listedPet = runtime.groupPetBuffIds and runtime.groupPetBuffIds.tick == runtime.tickSerial
+        and runtime.groupPetBuffIds.ids[targetId] == true
+    return b ~= 'Group + Pets' or not (listedPet or isAnyPet(targetId))
 end
 
 function runtime.cachedAfflictionStatus(targetId, kind)
@@ -20595,7 +20601,9 @@ function runtime.groupCureNeedsProbe(targetId, when, name, entry)
         local selfId = 0
         pcall(function() selfId = mq.TLO.Me.ID() or 0 end)
         if targetId == selfId then return false end
-        if entry and baseTok(entry.target) == 'Group + Pets' and isAnyPet(targetId) then return false end
+        local listedPet = runtime.groupPetBuffIds and runtime.groupPetBuffIds.tick == runtime.tickSerial
+            and runtime.groupPetBuffIds.ids[targetId] == true
+        if entry and baseTok(entry.target) == 'Group + Pets' and (listedPet or isAnyPet(targetId)) then return false end
         local sp = runtime.actionSpell(name, entry)
         local beneficial, effect = false, name
         pcall(function()
@@ -20909,6 +20917,9 @@ end
 -- Find living pets owned by the caster and other members of our group.
 function runtime.groupPetIds()
     local owners, pets, seen = {}, {}, {}
+    -- Membership is known even when Spawn.Type/Master/Owner do not identify
+    -- a group member's primary pet on this client. Share only this pass's IDs.
+    runtime.groupPetBuffIds = { tick = runtime.tickSerial, ids = seen }
     local count = tonumber(mq.TLO.Group.Members() or 0) or 0
     for i = 1, count do
         pcall(function()
@@ -21869,7 +21880,8 @@ function runtime.castGem(i, g, id)
         or (g.trigger_join == 'And' and g.when2 == 'missing buff')
     local petRecipient = false
     if missingBuff and id and id > 0 and id ~= mq.TLO.Me.ID() then
-        petRecipient = isSpawnMyPet(id) or isAnyPet(id)
+        petRecipient = (runtime.groupPetBuffIds and runtime.groupPetBuffIds.tick == runtime.tickSerial
+            and runtime.groupPetBuffIds.ids[id] == true) or isSpawnMyPet(id) or isAnyPet(id)
     end
     if missingBuff and not g.manual_rebuff and not g.recast_dot and not bardKeepSinging(g)
         and (petRecipient or runtime.isOrderedGroupBuffRecipient(id, g.target)) then
@@ -22006,7 +22018,9 @@ function runtime.castGem(i, g, id)
 
         local myPetId = 0
         pcall(function() myPetId = mq.TLO.Me.Pet.ID() or 0 end)
-        if (myPetId > 0 and id == myPetId) or isSpawnMyPet(id) or isAnyPet(id) then
+        local listedPet = runtime.groupPetBuffIds and runtime.groupPetBuffIds.tick == runtime.tickSerial
+            and runtime.groupPetBuffIds.ids[id] == true
+        if listedPet or (myPetId > 0 and id == myPetId) or isSpawnMyPet(id) or isAnyPet(id) then
             local bene = false
             pcall(function() bene = sp.Beneficial() end)
             if bene then
@@ -22736,7 +22750,9 @@ runtime.useClickie = function(c, id)
 
     local myPetId = 0
     pcall(function() myPetId = mq.TLO.Me.Pet.ID() or 0 end)
-    if id and id > 0 and ((myPetId > 0 and id == myPetId) or isSpawnMyPet(id) or isAnyPet(id)) then
+    local listedPet = runtime.groupPetBuffIds and runtime.groupPetBuffIds.tick == runtime.tickSerial
+        and runtime.groupPetBuffIds.ids[id] == true
+    if id and id > 0 and (listedPet or (myPetId > 0 and id == myPetId) or isSpawnMyPet(id) or isAnyPet(id)) then
         local cSpell = (c.spell and c.spell ~= '' and c.spell) or effName
         local durSec = 0
         local bene = false
@@ -27225,6 +27241,7 @@ runtime.onZoned = function()
     petState.myPets = {}
     runtime.petBuffCastHistory = {}
     runtime.petBuffObservations = {}
+    runtime.groupPetBuffIds = nil
     runtime.petBuffScanCache = nil
     petState.cachedPetBuffs = {}
     petState.summonPending = nil

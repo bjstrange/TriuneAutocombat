@@ -189,7 +189,7 @@ A plugin is one Lua file in `lua/tac/` that returns a table with an `id`, a `nam
 
 ## Version
 
-Current version: **3.5-dev.95**
+Current version: **3.5-dev.96**
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 
@@ -200,3 +200,7 @@ Group + Pets keeps positive pet-buff observations independently of cast history 
 ### Pet summon clickies (3.5-dev.95)
 
 Clickies with spell effect 33 (Summon Pet), including Orb of Mastery (Legendary) / Manifest Elements, default to **missing pet**. Existing entries saved with the old missing-buff default are updated when loaded. Keep the item enabled, with a nonzero threshold; choose the pet class if Auto cannot determine it for a multiclass character. Summons use the existing out-of-combat recovery pass and class-specific tracking. Item TimerReady is a remaining reuse time: zero permits activation; positive values wait for cooldown. Restart TAC after replacing lua/triune.lua.
+
+### Group pet target selection (3.5-dev.96)
+
+A fresh positive pet-buff observation is retained for its existing 60-second lifetime even if an untargeted peer or local cache reports an absence. A populated current target with verified absence still permits immediate recasting. Group pet IDs discovered from Group.Member.Pet and the existing multiclass pet scan are treated as pets for the current pass, avoiding ordinary group-member buff inspection for those IDs. Actual cast targeting and target restoration are unchanged.

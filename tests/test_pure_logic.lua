@@ -23039,6 +23039,66 @@ do
     assert_eq(world.summonSpell, 'Manifest Elements', 'Suite 123: summon tracker gets effect')
 end
 
+-- Suite 124: group pet inspection must not repeatedly select an already-buffed pet
+-- on conflicting untargeted data (3.5-dev.96).
+do
+    print('--- Suite 124: group pet targeting ---')
+    local function val(v) return function() return v end end
+    local world = { now = 1000, targeted = true, localStatus = true, peerMissing = true }
+    local R = { PET_BUFF_OBSERVATION_SEC = 60, tickSerial = 1 }
+    local E = { runtime = R, os = { time = function() return world.now end },
+        isAnyPet = val(false), isSpawnMyPet = val(false), isSpawnAlive = val(true),
+        getAllMyPets = val({}), petState = { myPets = {} },
+        baseTok = function(token) return token:gsub('^F: ', '') end,
+        mq = { TLO = {
+            Me = { ID = val(1), Pet = { ID = val(0) } },
+            Target = { ID = function() return world.targeted and 42 or 0 end, BuffsPopulated = val(true) },
+            Spawn = function() return { Master = { CleanName = val('Groupmate') } } end,
+            Group = { Members = val(1), Member = function() return { ID = val(2), Pet = { ID = val(42) } } end },
+            SpawnCount = function() return val(0) end,
+            Spell = function() return { ID = val(123) } end,
+        } },
+    }
+    R.petBuffKey = val('id:123')
+    R.groupBuffStatus = function() return world.localStatus end
+    R.boxnetApi = function() return { peerPetBuffs = function()
+        return { buffs = {}, complete = world.peerMissing }, 0
+    end } end
+    R.keepEntryTarget = val(false)
+    R.actionSpell = function() return { Beneficial = val(true), Name = val('Spirit of the Leopard') } end
+    for _, name in ipairs({'petBuffStatus', 'isPetBuffActive', 'groupPetIds',
+        'groupCureNeedsProbe', 'isOrderedGroupBuffRecipient'}) do
+        R[name] = loadFunc(src, name, E)
+    end
+    local active = loadFunc(src, 'buffActive', E)
+    local spell = 'Spirit of the Leopard'
+    assert_true(R.petBuffStatus(42, spell, 0), 'Suite 124: direct populated target confirms buff')
+    world.targeted, world.localStatus = false, nil
+    for i = 1, 5 do
+        world.now = world.now + 2
+        assert_true(R.isPetBuffActive(42, spell, 0), 'Suite 124: contradictory peer absence cannot trigger reselection')
+    end
+    world.localStatus = false
+    assert_true(R.isPetBuffActive(42, spell, 45), 'Suite 124: untargeted negative cache also cannot erase observed buff')
+    world.targeted = true
+    assert_eq(R.petBuffStatus(42, spell, 0), false, 'Suite 124: verified current target absence permits recast immediately')
+    world.localStatus = true
+    assert_true(R.petBuffStatus(42, spell, 0), 'Suite 124: re-observe active buff')
+    world.targeted, world.localStatus = false, nil
+    world.now = world.now + 61
+    assert_eq(R.petBuffStatus(42, spell, 0), false, 'Suite 124: fresh negative can win after observation expires')
+    world.peerMissing = false
+    assert_nil(R.petBuffStatus(42, spell, 0), 'Suite 124: incomplete data stays unknown')
+    assert_eq(R.groupPetIds()[1], 42, 'Suite 124: group member primary pet ID is known even without Spawn pet metadata')
+    assert_eq(R.isOrderedGroupBuffRecipient(42, 'F: Group + Pets'), false, 'Suite 124: known pet is not a normal group buff probe recipient')
+    assert_eq(R.groupCureNeedsProbe(42, 'missing buff', spell, {target = 'F: Group + Pets'}), false,
+        'Suite 124: no generic inspection target switch for known group pet')
+    world.localStatus = true
+    assert_true(active(42, spell, 0), 'Suite 124: known pet uses pet buff evidence even when Spawn classification fails')
+    R.tickSerial = 2
+    assert_true(R.isOrderedGroupBuffRecipient(42, 'F: Group + Pets'), 'Suite 124: stale membership not carried into another pass')
+end
+
 print(string.format('\n=== Results: %d passed, %d failed ===', pass, fail))
 if fail > 0 then
     print('\nFailures:')

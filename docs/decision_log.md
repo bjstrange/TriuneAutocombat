@@ -261,3 +261,13 @@ Not yet decided from the kit review: whether the ledger gets a Dependencies sect
 - **Design choices:** extend existing core pet-clickie recovery and summon tracking rather than add a plugin or separate casting loop. Keep the existing enable, threshold and trigger controls.
 - **Implementation choices:** use HasSPA or raw effect slots; cache determinate named-spell results. Normalize existing missing-buff defaults to missing pet. TimerReady seconds are checked independently of Me.ItemReady. Ambiguous multiclass summons require an explicit class selection. See MacroQuest documentation reference/data-types/datatype-item.md (TimerReady) and datatype-character.md (ItemReady).
 - **Open:** live MacroQuest/Project Triune verification, full LuaJIT test suite and Lua 5.1 compiler check. The focused LuaTeX simulation passed 27 assertions; a mutation changing SPA 33 to 34 failed seven assertions. LuaTeX compilation reported the same 184 main-chunk slots before and after.
+
+
+## DL-008 - Repeated group-pet target selection (2027-01-01)
+
+- **Story:** Xyrid repeatedly selects group members' pets while checking buffs, then restores its previous empty target. The user clarified that repeated selection, not target clearing, is the issue.
+- **Status:** implemented and focused simulation verified; exact live trigger remains unconfirmed.
+- **Requirement:** avoid repeated targeting merely to check a buff, preserving actual casting and target restoration.
+- **Design choices:** keep recent positive pet observations through contradictory untargeted absence, allow verified current-target absence to take precedence, and treat positively enumerated group pet IDs as pets when spawn classification is incomplete.
+- **Implementation choices:** reuse the existing 60-second observation expiration, with per-pass group pet membership derived from existing enumeration. No new settings or plugin dependency. Target restoration remains unchanged.
+- **Open:** full LuaJIT test suite and live Project Triune verification. Conflicting off-target absence may defer a new cast for the remainder of the 60-second observation lifetime. Focused simulation passed 16 checks; a mutation reversing the cache priority failed six.

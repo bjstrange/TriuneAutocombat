@@ -15,6 +15,8 @@
 
 - **3.5-dev.95: Restore automatic pet summon clickies.** Detect spell effect 33 on click effects (including Manifest Elements), migrate the old missing-buff default, and resolve the legendary Orb of Mastery as Mag. Respect the existing class-specific summon tracker, cooldown, combat/aggro, enable and burn settings; require explicit class selection when ambiguous. Treat TimerReady as remaining seconds independently of Me.ItemReady. Focused simulated tests: 27 pass; mutation check catches broken SPA detection. LuaTeX syntax check passes; LuaJIT/full suite and live MacroQuest validation pending.
 
+- **3.5-dev.96: Reduce repeated targeting of group pets.** Keep a recent positive pet-buff observation when untargeted cache/peer absence conflicts; verified absence on a populated current target still takes precedence. Use the currently enumerated group pet IDs to bypass ordinary group-buff probes and record casts even when Spawn pet classification is incomplete. Actual cast target restoration is unchanged. Focused LuaTeX simulation: 16 passed, deliberately breaking the observation priority failed six assertions; live verification and full LuaJIT suite pending.
+
 ---
 
 ## 2026-12-31
