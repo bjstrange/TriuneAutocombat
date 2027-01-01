@@ -5135,6 +5135,11 @@ do
     runtime.isMoveActive, runtime.aaGroupBusy = no, no
     runtime.aaTabOrder = function() return {} end
     runtime.sortedAAEntries = real('sortedAAEntries')
+    runtime.hasMissingPetTrigger = real('hasMissingPetTrigger')
+    runtime.clickieHasPetEffect = real('clickieHasPetEffect')
+    runtime.isPetSummonClickie = real('isPetSummonClickie')
+    runtime.clickieTargetContext = real('clickieTargetContext')
+    runtime.findRecoveryPetClickie = real('findRecoveryPetClickie')
     runtime.isClickieReady = real('isClickieReady')
     runtime.useClickie = real('useClickie')
     runtime.castGem = real('castGem')
@@ -22928,6 +22933,110 @@ do
     local raw = pcall(R.groupForegroundScan)
     assert_true(raw == false, 'Suite 122: the unprotected scan is what fails on that build')
     assert_true(src:find("mq.imgui.init('TriuneGroupForeground', runtime.groupForegroundMouse)", 1, true) ~= nil, 'Suite 122: the frame callback is the protected function')
+end
+
+-- Suite 123: SPA 33 clickies must replace only their missing class pet,
+-- out of combat, with zero remaining item reuse (3.5-dev.95).
+do
+    print('--- Suite 123: pet summon clickies ---')
+    local function val(v) return function() return v end end
+    local function callable(t, v) return setmetatable(t, { __call = val(v) }) end
+    local world = { timer = 0, missing = true, combat = false, aggro = false, item = true }
+    local effect = callable({ Attrib = function(i) return val(i == 1 and 33 or 0) end }, true)
+    local ordinary = callable({ HasSPA = val(false), Attrib = function() return val(0) end }, true)
+    local item = callable({ Clicky = { Spell = effect }, TimerReady = function()
+        if world.timerError then error('TimerReady missing') end
+        return world.timer
+    end }, true)
+    local orb = { name = 'Orb of Mastery (Legendary)', spell = 'Manifest Elements',
+        when = 'missing buff', target = 'F: Myself', enabled = true, pct = 100 }
+    local R = {}
+    local E = { runtime = R, loadout = { clickies = { orb } }, myClasses = {'Mag', 'Nec'},
+        petState = { PET_CLASSES = { Mag = true, Nec = true } },
+        castTracker = { isLockedOut = val(false) },
+        toCanonicalClassAbbr = function(cls) return cls end,
+        isCombat = function() return world.combat end,
+        isCastingOrStarting = val(false),
+        isPetMissingForClass = function(cls) return cls == 'Mag' and world.missing end,
+        mq = { TLO = {
+            Spell = function(name) return name == 'Manifest Elements' and effect or ordinary end,
+            FindItem = function() return world.item and item or callable({}, false) end,
+            Me = { ID = val(1), ItemReady = function()
+                if world.readyError then error('ItemReady missing') end
+                return val(world.ready)
+            end },
+        } },
+    }
+    E.ctrl, E.os, E.print = {}, { clock = val(100) }, function() end
+    E.isSitting, E.isDucking, E.isCasting, E.isMoveActive = val(false), val(false), val(false), val(false)
+    E.isHostileTarget, E.isSpawnMyPet, E.isAnyPet = val(false), val(false), val(false)
+    E.isTargetRequiredSpell, E.castThroughHostileTarget = val(false), val(false)
+    E.clearCursor = function() end
+    E.beginPetSummon = function(cls, spell)
+        world.summonClass, world.summonSpell = cls, spell
+        E.petState.summonPending = { untilAt = 112 }
+    end
+    E.mq.TLO.Me.Combat, E.mq.TLO.Target = val(false), { ID = val(1) }
+    E.mq.cmdf = function(fmt, name) world.command = string.format(fmt, name) end
+    item.CastTime, effect.Name, effect.Duration = val(0), val('Manifest Elements'), val(0)
+    R.lastCast = {}
+    R.actionSpell = function() return effect end
+    R.prepareRebuffApproach, R.keepEntryTarget, R.keepCastingTarget = val(true), val(false), val(false)
+    R.isRedirectableHeal = val(false)
+    R.touchSpellRecord = function() end
+    R.spellClassSuffix = val(nil)
+    R.isDetrimentalAction = val(false)
+    R.hasDowntimeAggroThreat = function() return world.aggro end
+    R.resolveTargetId = val(1)
+    R.conditionMet = function(when) return when == 'missing pet' end
+    R.rebuffSuppressed = val(false)
+    for _, name in ipairs({'hasMissingPetTrigger', 'clickieHasPetEffect', 'normalizePetClickie',
+        'isPetSummonClickie', 'clickiePetClass', 'clickieTargetContext', 'isClickieReady',
+        'findRecoveryPetClickie', 'useClickie'}) do
+        R[name] = loadFunc(src, name, E)
+    end
+    assert_true(R.clickieHasPetEffect(orb), 'Suite 123: user-confirmed Attrib[1]=33 detects Manifest Elements')
+    assert_true(R.clickieHasPetEffect({}, callable({ HasSPA = val(true) }, true)), 'Suite 123: direct HasSPA true supported')
+    assert_eq(R.clickieHasPetEffect({ spell = 'Other' }), false, 'Suite 123: non-pet clickie not detected')
+    R.normalizePetClickie(orb)
+    assert_eq(orb.when, 'missing pet', 'Suite 123: legacy default migrated')
+    local custom = { name = orb.name, spell = orb.spell, when = 'always' }
+    R.normalizePetClickie(custom)
+    assert_eq(custom.when, 'always', 'Suite 123: explicitly selected trigger retained')
+    assert_eq(R.clickiePetClass(orb), 'Mag', 'Suite 123: legendary epic resolves to mage')
+    assert_eq(R.clickiePetClass({ name = orb.name }), 'Mag', 'Suite 123: ranked item name resolves without spell field')
+    assert_eq(R.clickiePetClass({ name = 'Other Summon' }), nil, 'Suite 123: ambiguous multiclass summon requires selection')
+    assert_eq(R.clickiePetClass({ name = 'Other Summon', pet_class = 'Nec' }), 'Nec', 'Suite 123: explicit class honored')
+    world.readyError = true
+    assert_true(R.isClickieReady(orb), 'Suite 123: TimerReady zero works when ItemReady throws')
+    world.readyError, world.ready, world.timer = false, true, 23
+    assert_eq(R.isClickieReady(orb), false, 'Suite 123: positive remaining item timer blocks')
+    world.timerError = true
+    assert_true(R.isClickieReady(orb), 'Suite 123: ItemReady fallback if TimerReady unavailable')
+    world.ready = false
+    assert_eq(R.isClickieReady(orb), false, 'Suite 123: unavailable timer and false ItemReady block')
+    world.timerError, world.timer, world.ready = false, 0, nil
+    assert_eq(R.findRecoveryPetClickie(), orb, 'Suite 123: ready missing mage pet selected after combat')
+    world.missing = false
+    assert_nil(R.findRecoveryPetClickie(), 'Suite 123: existing mage pet prevents recovery')
+    assert_eq(R.useClickie(orb, 1), false, 'Suite 123: activation refuses existing mage pet')
+    world.missing, world.combat = true, true
+    assert_nil(R.findRecoveryPetClickie(), 'Suite 123: combat prevents recovery selection')
+    assert_eq(R.useClickie(orb, 1), false, 'Suite 123: activation refuses combat')
+    world.combat, world.aggro = false, true
+    assert_nil(R.findRecoveryPetClickie(), 'Suite 123: nearby aggro prevents recovery selection')
+    assert_eq(R.useClickie(orb, 1), false, 'Suite 123: activation refuses nearby aggro')
+    world.aggro, world.timer = false, 10
+    assert_nil(R.findRecoveryPetClickie(), 'Suite 123: cooldown prevents recovery selection')
+    world.timer, orb.enabled = 0, false
+    assert_nil(R.findRecoveryPetClickie(), 'Suite 123: disabled item stays disabled')
+    orb.enabled, world.item = true, false
+    assert_nil(R.findRecoveryPetClickie(), 'Suite 123: missing item cannot be selected')
+    world.item = true
+    assert_true(R.useClickie(orb, 1), 'Suite 123: ready missing pet activates clickie')
+    assert_eq(world.command, '/useitem "Orb of Mastery (Legendary)"', 'Suite 123: exact item is used')
+    assert_eq(world.summonClass, 'Mag', 'Suite 123: summon tracker gets mage class')
+    assert_eq(world.summonSpell, 'Manifest Elements', 'Suite 123: summon tracker gets effect')
 end
 
 print(string.format('\n=== Results: %d passed, %d failed ===', pass, fail))

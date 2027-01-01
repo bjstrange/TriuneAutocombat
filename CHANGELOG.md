@@ -13,6 +13,8 @@
   - The specific in-game regression still needs confirmation.
 - Establish the GitHub `dev` branch as the home for development builds. Commit the complete user-approved 3.5-dev.91 core there; leave the stable 3.6.1 core on `main`.
 
+- **3.5-dev.95: Restore automatic pet summon clickies.** Detect spell effect 33 on click effects (including Manifest Elements), migrate the old missing-buff default, and resolve the legendary Orb of Mastery as Mag. Respect the existing class-specific summon tracker, cooldown, combat/aggro, enable and burn settings; require explicit class selection when ambiguous. Treat TimerReady as remaining seconds independently of Me.ItemReady. Focused simulated tests: 27 pass; mutation check catches broken SPA detection. LuaTeX syntax check passes; LuaJIT/full suite and live MacroQuest validation pending.
+
 ---
 
 ## 2026-12-31

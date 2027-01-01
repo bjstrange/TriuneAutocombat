@@ -35,7 +35,7 @@ local mq                = require('mq')
 local ImGui             = require('ImGui')
 local scriptDir         = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "./"
 package.path            = scriptDir .. "?.lua;" .. package.path
-local VERSION           = '3.5-dev.94'
+local VERSION           = '3.5-dev.95'
 local open              = true
 -- Shared Begin wrapper for core and plugins using core.ImGui. Keep the
 -- original module untouched so unrelated Lua windows are not affected.
@@ -2416,6 +2416,73 @@ local function isPetMissingForClass(cls)
     return #getAllMyPets() == 0
 end
 
+-- Pet-summon click effects may be unscribed and report SPA 33 through Attrib.
+-- Keep this detection separate from gem categorization (which has other SPAs).
+function runtime.clickieHasPetEffect(c, effect)
+    if not c then return false end
+    -- Spell attributes are static; avoid scanning all slots every UI frame.
+    -- Cache only resolved named spells, never a failed/missing item lookup.
+    local cacheKey
+    if not effect then
+        runtime.clickiePetEffectCache = runtime.clickiePetEffectCache or {}
+        if c.spell and runtime.clickiePetEffectCache[c.spell] ~= nil then
+            return runtime.clickiePetEffectCache[c.spell]
+        end
+        pcall(function()
+            if c.spell and c.spell ~= '' then
+                local sp = mq.TLO.Spell(c.spell)
+                if sp and sp() then effect, cacheKey = sp, c.spell end
+            end
+        end)
+        if not effect and c.name and c.name ~= '' then
+            pcall(function()
+                local item = mq.TLO.FindItem('=' .. c.name)
+                if item and item() then effect = item.Clicky.Spell end
+            end)
+        end
+    end
+    if not effect then return false end
+    local ok, has = pcall(function()
+        local value = effect.HasSPA(33)
+        if type(value) == 'function' or type(value) == 'userdata' then return value() end
+        return value
+    end)
+    if ok and (has == true or tonumber(has) == 1) then
+        if cacheKey then runtime.clickiePetEffectCache[cacheKey] = true end
+        return true
+    end
+    -- Some emulator clients expose the raw effect slots but not HasSPA.
+    local complete = true
+    for slot = 1, 12 do
+        local attrOk, attr = pcall(function()
+            local value = effect.Attrib(slot)
+            if type(value) == 'function' or type(value) == 'userdata' then return value() end
+            return value
+        end)
+        if attrOk and tonumber(attr) == 33 then
+            if cacheKey then runtime.clickiePetEffectCache[cacheKey] = true end
+            return true
+        end
+        if not attrOk or tonumber(attr) == nil then complete = false end
+    end
+    if cacheKey and (complete or (ok and (has == false or tonumber(has) == 0))) then
+        runtime.clickiePetEffectCache[cacheKey] = false
+    end
+    return false
+end
+
+function runtime.isPetSummonClickie(c)
+    return c ~= nil and (runtime.hasMissingPetTrigger(c) or runtime.clickieHasPetEffect(c))
+end
+
+-- Old auto-added clickies defaulted to missing buff, even for summons.
+-- Migrate that default only; other configured triggers are retained.
+function runtime.normalizePetClickie(c)
+    if (c.when == nil or c.when == 'missing buff') and runtime.clickieHasPetEffect(c) then
+        c.when = 'missing pet'
+    end
+end
+
 -- Item effects are not scribed spells, and clickie entries historically
 -- used ALL as their class. Resolve the class of the summoned pet separately.
 function runtime.clickiePetClass(c)
@@ -2425,7 +2492,7 @@ function runtime.clickiePetClass(c)
     local name = tostring(c.name or ''):lower():match('^%s*(.-)%s*$')
     local effect = tostring(c.spell or ''):lower():match('^%s*(.-)%s*$')
     -- The magician epic's click effect has no scribed spell class suffix.
-    if name == 'orb of mastery' or effect == 'manifest elements' then return 'Mag' end
+    if name == 'orb of mastery' or name:match('^orb of mastery%s*%(') or effect == 'manifest elements' then return 'Mag' end
     local qualified = toCanonicalClassAbbr(runtime.spellClassSuffix(c.spell) or c.cls)
     if qualified and petState.PET_CLASSES[qualified] then return qualified end
     -- For other summons, infer only if the character has a single pet class.
@@ -2441,7 +2508,7 @@ function runtime.clickiePetClass(c)
 end
 
 function runtime.clickieTargetContext(c)
-    if runtime.hasMissingPetTrigger(c) then
+    if runtime.isPetSummonClickie(c) then
         -- A pet summon is self-cast, never targeted at the missing pet.
         return c.target == 'None' and 'None' or 'F: Myself', runtime.clickiePetClass(c) or 'ALL', false
     end
@@ -6282,6 +6349,7 @@ function runtime.applyEntry(e)
     if type(e.clickies) == 'table' then
         for _, v in ipairs(e.clickies) do
             if type(v) == 'table' and v.name then
+                runtime.normalizePetClickie(v)
                 table.insert(loadout.clickies, v)
             end
         end
@@ -11296,11 +11364,13 @@ function UI.addClickieFromCursor()
     local spellName = ''
     local castTime = 0
     local isBene = true
+    local clickSpell
 
     pcall(function()
         if it.Clicky and it.Clicky() then
             local sp = it.Clicky.Spell
             if sp and sp() then
+                clickSpell = sp
                 spellName = tostring(sp.Name() or '')
                 castTime = tonumber(it.Clicky.CastTime() or sp.CastTime() or 0) or 0
                 isBene = not not sp.Beneficial()
@@ -11312,6 +11382,7 @@ function UI.addClickieFromCursor()
         pcall(function()
             local sp = it.Spell
             if sp and sp() then
+                clickSpell = sp
                 spellName = tostring(sp.Name() or '')
                 castTime = tonumber(it.CastTime() or sp.CastTime() or 0) or 0
                 isBene = not not sp.Beneficial()
@@ -11326,7 +11397,9 @@ function UI.addClickieFromCursor()
 
     local defTarget = isBene and 'F: Myself' or 'E: Current Target'
     local defWhen = isBene and 'missing buff' or 'in combat'
-    if itemName:lower() == 'orb of mastery' or spellName:lower() == 'manifest elements' then
+    if runtime.clickieHasPetEffect({ name = itemName, spell = spellName }, clickSpell)
+        or itemName:lower():match('^orb of mastery%s*%(')
+        or itemName:lower() == 'orb of mastery' or spellName:lower() == 'manifest elements' then
         defTarget, defWhen = 'F: Myself', 'missing pet'
     end
     local defPct = 100
@@ -11507,7 +11580,7 @@ function UI.drawClickieTab()
                 end
 
                 UI.drawSecondTrigger(c)
-                if runtime.hasMissingPetTrigger(c) then
+                if runtime.isPetSummonClickie(c) then
                     local classes = {'Auto'}
                     for _, cls in ipairs(myClasses or {}) do
                         if petState.PET_CLASSES[cls] then classes[#classes + 1] = cls end
@@ -22526,15 +22599,12 @@ function runtime.isClickieReady(c)
     local fi = mq.TLO.FindItem('=' .. c.name)
     if not fi or not fi() then fi = mq.TLO.FindItem(c.name) end
     if not fi or not fi() then return false end
-    local ready = false
-    pcall(function()
-        if mq.TLO.Me.ItemReady(c.name)() then
-            ready = true
-        elseif fi.TimerReady and tonumber(fi.TimerReady()) == 0 then
-            ready = true
-        end
-    end)
-    return ready, fi
+    -- TimerReady is seconds remaining, not a boolean. Zero means ready.
+    -- Probe independently so an unavailable Me.ItemReady cannot skip it.
+    local timerOk, timer = pcall(function() return tonumber(fi.TimerReady()) end)
+    if timerOk and timer ~= nil and timer >= 0 then return timer == 0, fi end
+    local readyOk, ready = pcall(function() return mq.TLO.Me.ItemReady(c.name)() end)
+    return readyOk and (ready == true or tonumber(ready) == 1), fi
 end
 
 runtime.useClickie = function(c, id)
@@ -22542,10 +22612,10 @@ runtime.useClickie = function(c, id)
     if runtime.rebuffSuppressed(c, id) then return false end
     if not c or not c.name or c.name == '' then return false end
     local effName = (c.spell and c.spell ~= '') and c.spell or c.name
-    local petSummon = runtime.hasMissingPetTrigger(c)
+    local petSummon = runtime.isPetSummonClickie(c)
     local petClass = petSummon and runtime.clickiePetClass(c) or nil
     if petSummon then
-        if isCombat() or runtime.hasDowntimeAggroThreat() or isCastingOrStarting()
+        if not petClass or isCombat() or runtime.hasDowntimeAggroThreat() or isCastingOrStarting()
             or not isPetMissingForClass(petClass) then return false end
         id = mq.TLO.Me.ID()
     end
@@ -29644,12 +29714,14 @@ end
 function runtime.findRecoveryPetClickie()
     for _, c in ipairs(loadout.clickies or {}) do
         local pct = tonumber(c.pct) or 100
-        if c.enabled ~= false and pct > 0 and runtime.hasMissingPetTrigger(c)
+        if c.enabled ~= false and pct > 0 and runtime.isPetSummonClickie(c)
             and (tonumber(c.min_xtar) or 1) <= 1 and (not c.burn_only or runtime.burnActive()) then
             local target, cls = runtime.clickieTargetContext(c)
             local name = (c.spell and c.spell ~= '') and c.spell or c.name
             local id = runtime.resolveTargetId(target, cls, c.when, name, pct, c)
-            if id and not castTracker.isLockedOut(name, id, c.kind)
+            local petClass = runtime.clickiePetClass(c)
+            if petClass and not isCombat() and not runtime.hasDowntimeAggroThreat()
+                and isPetMissingForClass(petClass) and id and not castTracker.isLockedOut(name, id, c.kind)
                 and runtime.conditionMet(c.when, pct, name, id, cls, target, c)
                 and runtime.isClickieReady(c) then return c, id end
         end
