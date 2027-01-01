@@ -35,7 +35,7 @@ local mq                = require('mq')
 local ImGui             = require('ImGui')
 local scriptDir         = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "./"
 package.path            = scriptDir .. "?.lua;" .. package.path
-local VERSION           = '3.5-dev.96'
+local VERSION           = '3.5-dev.97'
 local open              = true
 -- Shared Begin wrapper for core and plugins using core.ImGui. Keep the
 -- original module untouched so unrelated Lua windows are not affected.
@@ -23757,6 +23757,13 @@ function runtime.huntXtarMaxDist()
     return math.max(base, maxScan)
 end
 
+-- A distant XTarget rejected by the Hunt XTarget picker must not re-enter
+-- through the ordinary NPC scan. This also covers the closer-target scan.
+function runtime.huntRoamRejectsXTarget(id)
+    return ctrl.mode == 'Puller' and ctrl.submode ~= 'Camp'
+        and isXTargetId(id) and distToId(id) > runtime.huntXtarMaxDist()
+end
+
 -- Keep a melee pull attached to a roaming NPC once it is close and visible.
 -- Dedicated spell/bow/pet pulls keep their existing tag and positioning rules.
 function runtime.pullerMeleeApproach(id)
@@ -26251,7 +26258,8 @@ function runtime.findRoamTarget(searchRadius, searchMaxZ, minLevel, maxLevel, fr
                 end)
                 local isDead = dead or stype == 'Corpse' or state == 'DEAD'
                 -- (isHostileTarget below already covers isSpawnPetOrPlayer)
-                if not isDead and runtime.isPullAllowed(sname) and runtime.isConAllowed(s) and not isUnreachable(sid) then
+                if not isDead and not runtime.huntRoamRejectsXTarget(sid)
+                    and runtime.isPullAllowed(sname) and runtime.isConAllowed(s) and not isUnreachable(sid) then
                     local sy = s.Y() or 0
                     local sx = s.X() or 0
                     if not outsideAnchor(sy, sx) then
@@ -28417,9 +28425,10 @@ local function combatTick()
                     haveNPC = false
                     clearTarget()
                 elseif isXTargetId(tid) then
-                    if (distToId(tid) > (maxHuntXtarDist + 20) or runtime.anchorRejects(tid)) and not mq.TLO.Me.Combat() then
-                        -- XTarget is beyond max chase range + buffer (or outside the
-                        -- combat anchor circle) and not actively engaged in melee
+                    if (runtime.huntRoamRejectsXTarget(tid) or runtime.anchorRejects(tid)) and not mq.TLO.Me.Combat() then
+                        -- XTarget is beyond the actual chase limit (or outside the
+                        -- combat anchor circle) and not actively engaged in melee.
+                        -- The roam scan now rejects the same distant XTarget.
                         haveNPC = false
                         clearTarget()
                         stopMoving()

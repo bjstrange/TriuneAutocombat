@@ -17,6 +17,8 @@
 
 - **3.5-dev.96: Reduce repeated targeting of group pets.** Keep a recent positive pet-buff observation when untargeted cache/peer absence conflicts; verified absence on a populated current target still takes precedence. Use the currently enumerated group pet IDs to bypass ordinary group-buff probes and record casts even when Spawn pet classification is incomplete. Actual cast target restoration is unchanged. Focused LuaTeX simulation: 16 passed, deliberately breaking the observation priority failed six assertions; live verification and full LuaJIT suite pending.
 
+- **3.5-dev.97: Stop repeated Hunt acquisition of distant XTargets.** Apply the same XTarget chase limit to the ordinary roaming and closer-target scans and to the retained Hunt target. A distant XTarget can no longer be cleared and immediately reselected through the fallback scan, while ordinary NPCs remain eligible. Add regression coverage for the reported 264-unit case and range/setting changes.
+
 ---
 
 ## 2026-12-31

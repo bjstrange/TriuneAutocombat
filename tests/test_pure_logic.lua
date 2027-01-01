@@ -23099,6 +23099,35 @@ do
     assert_true(R.isOrderedGroupBuffRecipient(42, 'F: Group + Pets'), 'Suite 124: stale membership not carried into another pass')
 end
 
+-- Suite 125: Hunt must not reacquire distant XTargets via the roaming scan.
+do
+    print('--- Suite 125: Hunt distant XTarget selection ---')
+    local ctrl = { mode = 'Puller', submode = 'Hunt', xtar_nav_dist = 150,
+        hunter_radius = 1500, ignore_distant_xtargets = true }
+    local distance, xt = 264.1, true
+    local R = {}
+    local E = { runtime = R, ctrl = ctrl,
+        isXTargetId = function() return xt end,
+        distToId = function() return distance end }
+    R.huntXtarMaxDist = loadFunc(src, 'huntXtarMaxDist', E)
+    R.huntRoamRejectsXTarget = loadFunc(src, 'huntRoamRejectsXTarget', E)
+    assert_true(R.huntRoamRejectsXTarget(92), 'Suite 125: distant XTarget rejected by roaming scan')
+    assert_true(R.huntRoamRejectsXTarget(92), 'Suite 125: same distant XTarget remains rejected next tick')
+    distance = 150
+    assert_eq(R.huntRoamRejectsXTarget(92), false, 'Suite 125: XTarget eligible when back in range')
+    distance, xt = 264.1, false
+    assert_eq(R.huntRoamRejectsXTarget(92), false, 'Suite 125: ordinary NPC at same distance is eligible')
+    xt, ctrl.ignore_distant_xtargets = true, false
+    assert_eq(R.huntRoamRejectsXTarget(92), false, 'Suite 125: widened hunt limit when option off')
+    ctrl.ignore_distant_xtargets, ctrl.submode = true, 'Camp'
+    assert_eq(R.huntRoamRejectsXTarget(92), false, 'Suite 125: Camp scan behavior unchanged')
+    local roam = extractFunction(src, 'findRoamTarget')
+    assert_true(roam:find('not runtime.huntRoamRejectsXTarget(sid)', 1, true) ~= nil,
+        'Suite 125: normal roam scan applies distant XTarget rejection')
+    assert_true(src:find('runtime.huntRoamRejectsXTarget(tid) or runtime.anchorRejects(tid)', 1, true) ~= nil,
+        'Suite 125: selected Hunt target uses same limit')
+end
+
 print(string.format('\n=== Results: %d passed, %d failed ===', pass, fail))
 if fail > 0 then
     print('\nFailures:')
