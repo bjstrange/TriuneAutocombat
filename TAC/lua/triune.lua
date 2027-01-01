@@ -35,7 +35,7 @@ local mq                = require('mq')
 local ImGui             = require('ImGui')
 local scriptDir         = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "./"
 package.path            = scriptDir .. "?.lua;" .. package.path
-local VERSION           = '3.5-dev.93'
+local VERSION           = '3.5-dev.94'
 local open              = true
 -- Shared Begin wrapper for core and plugins using core.ImGui. Keep the
 -- original module untouched so unrelated Lua windows are not affected.
@@ -18705,11 +18705,9 @@ function runtime.primaryPetBuffStatus(name, minSec)
         return n:lower() == name:lower() or runtime.petBuffKey(n) == wanted or isGemMatching(n, name)
     end
     local function active(index)
-        local ms
-        pcall(function() ms = tonumber(pet.BuffDuration(index)()) end)
-        -- Some emulator clients briefly report zero while the icon is up.
-        -- Preserve that positive presence and do not spam the cast.
-        return minSec <= 0 or not ms or ms <= 0 or ms / 1000 > minSec
+        -- Project Triune timers can differ from standard EQ: a visible icon
+        -- is positive evidence regardless of its reported duration.
+        return true
     end
     local slot
     pcall(function() slot = tonumber(pet.Buff(name)()) end)
@@ -18738,47 +18736,90 @@ function runtime.primaryPetBuffStatus(name, minSec)
     return nil
 end
 
+-- Retain observed presence separately from optimistic cast history. A
+-- periodic inspection is necessary when no client has newer evidence.
+runtime.PET_BUFF_OBSERVATION_SEC = 60
 function runtime.petBuffStatus(petId, name, minSec)
     if not petId or petId <= 0 or not name or name == '' then return false end
     minSec = tonumber(minSec) or 0
+    local key = runtime.petBuffKey(name)
+    local now = os.time()
+    runtime.petBuffObservations = runtime.petBuffObservations or {}
+    local observations = runtime.petBuffObservations[petId] or {}
+    runtime.petBuffObservations[petId] = observations
+    local function remember(age)
+        age = math.max(0, tonumber(age) or 0)
+        local untilAt = now + runtime.PET_BUFF_OBSERVATION_SEC - age
+        if untilAt <= now then return nil end
+        observations[key] = math.max(observations[key] or 0, untilAt)
+        return true
+    end
     local primaryId = 0
     pcall(function() primaryId = tonumber(mq.TLO.Me.Pet.ID()) or 0 end)
-    local primary
-    if primaryId == petId then primary = runtime.primaryPetBuffStatus(name, minSec) end
-    if primary == true then return true end
-    -- Reuse the exact-ID, fresh cachedbuff path for primary, secondary and
-    -- other group members' pets. Do not query a PC peer using a pet name.
-    local observed = runtime.groupBuffStatus(petId, name, minSec, true)
-    if observed == true then return true end
-
+    if primaryId == petId and runtime.primaryPetBuffStatus(name, 0) == true then return remember(0) end
+    local targeted = false
+    pcall(function() targeted = mq.TLO.Target.ID() == petId and mq.TLO.Target.BuffsPopulated() == true end)
+    -- Presence only: don't classify a still-present pet buff as missing based
+    -- on standard EQ duration/refresh thresholds.
+    local observed = runtime.groupBuffStatus(petId, name, 0, true)
+    if observed == true then return remember(0) end
     local records = runtime.petBuffCastHistory and runtime.petBuffCastHistory[petId]
-    local key = runtime.petBuffKey(name)
     local rec = records and records[key]
-    local now = os.time()
     if rec and now < rec.pendingUntil then return true end
-    if primary == false or observed == false then
-        -- A fresh, complete inspection or positive near-expiry timer takes
-        -- precedence over history (including buffs dispelled early).
+    if observed == false and targeted then
+        observations[key] = nil
+        if records then records[key] = nil end
+        return false
+    end
+    local sid = tonumber(key:match('^id:(%d+)$'))
+    local confirmedMissing, positive = false, false
+    if sid then
+        pcall(function()
+            if not mq.TLO.PetBuffs then return end
+            local b = mq.TLO.PetBuffs(tostring(petId)).Buff(tostring(sid))
+            if tonumber(b.Known()) ~= 1 then return end
+            if tonumber(b.Active()) == 1 then
+                positive = remember(tonumber(b.Staleness()) or runtime.PET_BUFF_OBSERVATION_SEC) == true
+            elseif tonumber(b.Active()) == 0 then confirmedMissing = true end
+        end)
+        pcall(function()
+            local owner = mq.TLO.Spawn(petId).Master.CleanName()
+            local bn = runtime.boxnetApi()
+            if not owner or not bn or type(bn.peerPetBuffs) ~= 'function' then return end
+            local report, age = bn.peerPetBuffs(owner, petId, runtime.BOXNET_FRESH_SEC or 3)
+            if type(report) ~= 'table' then return end
+            local b = report.buffs[sid]
+            if b then positive = remember((tonumber(b.age) or 60) + (tonumber(age) or 0)) == true or positive
+            elseif report.complete then confirmedMissing = true end
+        end)
+    end
+    if positive then return true end
+    if confirmedMissing then
+        observations[key] = nil
+        if records then records[key] = nil end
+        return false
+    end
+    if (observations[key] or 0) > now then return true end
+    observations[key] = nil
+    if observed == false then
         if records then records[key] = nil end
         return false
     end
     if rec then
+        -- Preserve the existing cast retry guard when we have no view.
+        -- Actual visible presence and verified missing data take precedence.
         if now < rec.expiresAt and (minSec <= 0 or rec.expiresAt - now > minSec) then return true end
         records[key] = nil
     end
-    -- No trustworthy view: a non-stacking effect is another positive signal.
     local stacks
     pcall(function()
         local sp = mq.TLO.Spell(name)
         if sp and sp() and sp.Beneficial() then
-            if primaryId == petId then
-                stacks = sp.StacksPet()
-            elseif mq.TLO.Target.ID() == petId and mq.TLO.Target.BuffsPopulated() == true then
-                stacks = sp.StacksTarget()
-            end
+            if primaryId == petId then stacks = sp.StacksPet()
+            elseif targeted then stacks = sp.StacksTarget() end
         end
     end)
-    if stacks == false then return true end
+    if stacks == false then return remember(0) end
     return nil
 end
 
@@ -27113,6 +27154,7 @@ runtime.onZoned = function()
     runtime.discCooldown = {}
     petState.myPets = {}
     runtime.petBuffCastHistory = {}
+    runtime.petBuffObservations = {}
     runtime.petBuffScanCache = nil
     petState.cachedPetBuffs = {}
     petState.summonPending = nil
@@ -31710,6 +31752,18 @@ local function runMainLoop()
             if petState.cachedPetBuffs then
                 for id, rec in pairs(petState.cachedPetBuffs) do
                     if type(rec) ~= 'table' or (nowHk - (rec.time or 0)) > 300 then petState.cachedPetBuffs[id] = nil end
+                end
+            end
+            if runtime.petBuffObservations then
+                local wallNow = os.time()
+                for id, records in pairs(runtime.petBuffObservations) do
+                    if not isSpawnAlive(id) then runtime.petBuffObservations[id] = nil
+                    else
+                        for k, expires in pairs(records) do
+                            if wallNow >= expires then records[k] = nil end
+                        end
+                        if not next(records) then runtime.petBuffObservations[id] = nil end
+                    end
                 end
             end
             if runtime.petBuffCastHistory then
