@@ -35,7 +35,7 @@ local mq                = require('mq')
 local ImGui             = require('ImGui')
 local scriptDir         = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "./"
 package.path            = scriptDir .. "?.lua;" .. package.path
-local VERSION           = '3.5-dev.99'
+local VERSION           = '3.5-dev.100'
 local open              = true
 -- Shared Begin wrapper for core and plugins using core.ImGui. Keep the
 -- original module untouched so unrelated Lua windows are not affected.
@@ -21868,6 +21868,88 @@ function runtime.announceBCA(entry, abilityName, targetId)
     runtime.sendAnnouncement('Casting %s on %s (%d)', safeAbility, safeTarget, tid)
 end
 
+-- Inspect uncertain recipient buff data before reserving the Puller.
+-- Both the memorization and the cast path must use the same decision.
+function runtime.missingBuffRecipientType(g, id)
+    local missingBuff = (g.when == 'missing buff' and g.trigger_join ~= 'Or')
+        or (g.trigger_join == 'And' and g.when2 == 'missing buff')
+    if not missingBuff or g.manual_rebuff or g.recast_dot or bardKeepSinging(g)
+        or not id or id <= 0 or id == mq.TLO.Me.ID() then return nil end
+    local primary = 0
+    pcall(function() primary = tonumber(mq.TLO.Me.Pet.ID()) or 0 end)
+    if id == primary or (runtime.groupPetBuffIds and runtime.groupPetBuffIds.tick == runtime.tickSerial
+        and runtime.groupPetBuffIds.ids[id] == true)
+        or (runtime.petBuffCastHistory and runtime.petBuffCastHistory[id])
+        or isSpawnMyPet(id) or isAnyPet(id) then return 'pet' end
+    if runtime.isOrderedGroupBuffRecipient(id, g.target) then return 'group' end
+    return nil
+end
+
+-- Caller has selected the recipient. Unknown pets can still receive one
+-- attempted cast; unknown ordinary group members must be inspected first.
+function runtime.verifyMissingBuffRecipient(g, id, effectName, recipient)
+    if not recipient then return true end
+    local minSec = (not isCombat() and tonumber(ctrl.buff_refresh_sec)) or 0
+    if ctrl.hot_refresh_early and g.cls ~= 'Brd' and runtime.isMaintainableHoT(effectName, g) then
+        minSec = 5
+    elseif g.cls == 'Brd' then
+        minSec = 0
+    end
+    local populated
+    if mq.TLO.Target.ID() == id then
+        pcall(function() populated = mq.TLO.Target.BuffsPopulated() end)
+        if populated == false then
+            mq.delay(500, function()
+                return mq.TLO.Target.ID() ~= id or mq.TLO.Target.BuffsPopulated() == true
+            end)
+            pcall(function() populated = mq.TLO.Target.BuffsPopulated() end)
+        end
+    end
+    local verified = mq.TLO.Target.ID() == id and populated ~= false
+    if verified and populated == true then
+        runtime.groupCureObserved = runtime.groupCureObserved or {}
+        runtime.groupCureObserved[id] = os.clock()
+    end
+    local active
+    if recipient == 'pet' then
+        runtime.petBuffScanCache = nil
+        active = runtime.petBuffStatus(id, effectName, minSec)
+        verified = mq.TLO.Target.ID() == id
+    else
+        active = runtime.groupBuffStatus(id, effectName, minSec)
+    end
+    if not verified or active == true or (recipient ~= 'pet' and active == nil) then
+        if ctrl.debug_mode then
+            runtime.groupBuffDiagAt = runtime.groupBuffDiagAt or {}
+            local diagKey = tostring(id) .. ':' .. effectName
+            local now = os.clock()
+            if now - (runtime.groupBuffDiagAt[diagKey] or -100) > 5 then
+                runtime.groupBuffDiagAt[diagKey] = now
+                print(string.format('[Triune buff] Skip %s on #%d: %s (refresh=%ds)',
+                    effectName, id, active == true and 'already active' or 'recipient not verified', minSec))
+            end
+        end
+        return false
+    end
+    return true
+end
+
+-- Off-bar candidates must not reserve the Puller or swap a gem merely to
+-- discover that the target was already buffed. Restore the earlier target
+-- regardless of the outcome of this non-casting inspection.
+function runtime.preflightRebuffRecipient(g, id, spellName)
+    local recipient = runtime.missingBuffRecipientType(g, id)
+    if not recipient then return true end
+    local effectName = spellName
+    pcall(function() effectName = runtime.actionSpell(spellName, g).Name() or spellName end)
+    local orig = mq.TLO.Target.ID() or 0
+    if orig ~= id and not runtime.setTarget(id) then return false end
+    local needed = runtime.verifyMissingBuffRecipient(g, id, effectName, recipient)
+        and not runtime.rebuffSuppressed(g, id)
+    if orig ~= id then runtime.restoreInstantTarget(orig, id, true) end
+    return needed
+end
+
 function runtime.castGem(i, g, id)
     if runtime.passiveMode and not runtime.isPassiveHeal(g and g.spell, g) then return false end
     if not g or runtime.isManualGem(g) or (tonumber(g.pct) or 100) <= 0 then return false end
@@ -21932,7 +22014,6 @@ function runtime.castGem(i, g, id)
         return false
     end
 
-    if g and g.when == 'missing buff' and g.cls ~= 'Brd' and not ((ctrl and ctrl.hot_refresh_early) and runtime.isMaintainableHoT(g.spell, g)) and runtime.buffPullHoldNote then if not runtime.prepareRebuffApproach(g.spell) then return false end end
     local selfCast = (id == mq.TLO.Me.ID())
     local orig = mq.TLO.Target.ID() or 0
     local wasAttacking = mq.TLO.Me.Combat()
@@ -21943,59 +22024,19 @@ function runtime.castGem(i, g, id)
     local needsTarget = (orig ~= id) and not keepHostile
     if needsTarget and not runtime.setTarget(id, g.when == 'ally is Dead') then return false end
 
-    local missingBuff = (g.when == 'missing buff' and g.trigger_join ~= 'Or')
-        or (g.trigger_join == 'And' and g.when2 == 'missing buff')
-    local petRecipient = false
-    if missingBuff and id and id > 0 and id ~= mq.TLO.Me.ID() then
-        petRecipient = (runtime.groupPetBuffIds and runtime.groupPetBuffIds.tick == runtime.tickSerial
-            and runtime.groupPetBuffIds.ids[id] == true) or isSpawnMyPet(id) or isAnyPet(id)
+    local recipient = runtime.missingBuffRecipientType(g, id)
+    if recipient and (not runtime.verifyMissingBuffRecipient(g, id, sp.Name() or g.spell, recipient)
+        or runtime.rebuffSuppressed(g, id)) then
+        runtime.abortPendingCast(orig, id, keepHostile)
+        return false
     end
-    if missingBuff and not g.manual_rebuff and not g.recast_dot and not bardKeepSinging(g)
-        and (petRecipient or runtime.isOrderedGroupBuffRecipient(id, g.target)) then
-        local effectName = sp.Name() or g.spell
-        local minSec = (not isCombat() and tonumber(ctrl.buff_refresh_sec)) or 0
-        if ctrl.hot_refresh_early and g.cls ~= 'Brd' and runtime.isMaintainableHoT(effectName, g) then
-            minSec = 5
-        elseif g.cls == 'Brd' then
-            minSec = 0
-        end
-        local populated
-        if mq.TLO.Target.ID() == id then
-            pcall(function() populated = mq.TLO.Target.BuffsPopulated() end)
-            if populated == false then
-                mq.delay(500, function()
-                    return mq.TLO.Target.ID() ~= id or mq.TLO.Target.BuffsPopulated() == true
-                end)
-                pcall(function() populated = mq.TLO.Target.BuffsPopulated() end)
-            end
-        end
-        local verified = mq.TLO.Target.ID() == id and populated ~= false
-        if verified and populated == true then
-            runtime.groupCureObserved = runtime.groupCureObserved or {}
-            runtime.groupCureObserved[id] = os.clock()
-        end
-        local active
-        if petRecipient then
-            runtime.petBuffScanCache = nil -- repeat live observation after selection
-            active = runtime.petBuffStatus(id, effectName, minSec)
-            -- Some pets cannot populate Target.Buffs even after targeting.
-            -- Permit one attempt on unknown data; its per-pet history then
-            -- prevents repeated casts while the effect should still be up.
-            verified = mq.TLO.Target.ID() == id
-        else
-            active = runtime.groupBuffStatus(id, effectName, minSec)
-        end
-        if not verified or active == true or (not petRecipient and active == nil) then
-            if ctrl.debug_mode then
-                runtime.groupBuffDiagAt = runtime.groupBuffDiagAt or {}
-                local diagKey = tostring(id) .. ':' .. effectName
-                local now = os.clock()
-                if now - (runtime.groupBuffDiagAt[diagKey] or -100) > 5 then
-                    runtime.groupBuffDiagAt[diagKey] = now
-                    print(string.format('[Triune buff] Skip %s on #%d: %s (refresh=%ds)',
-                        effectName, id, active == true and 'already active' or 'recipient not verified', minSec))
-                end
-            end
+
+    -- Do not broadcast a recovery hold for an inspection-only target switch.
+    -- A real missing buff may still need the normal approach to the Puller.
+    if g.when == 'missing buff' and g.cls ~= 'Brd'
+        and not ((ctrl and ctrl.hot_refresh_early) and runtime.isMaintainableHoT(g.spell, g))
+        and runtime.buffPullHoldNote then
+        if not runtime.prepareRebuffApproach(g.spell) then
             runtime.abortPendingCast(orig, id, keepHostile)
             return false
         end
@@ -27769,7 +27810,10 @@ function runtime.processDowntimeBuffing(recoveryOnly)
                     and not castTracker.isLockedOut(autoEntry.name, autoTargetId, autoEntry.kind) then
                     if not runtime.hasSuppressionField(mq.TLO.Me.ID()) and not buffActive(autoTargetId, 'Suppression Field')
                         and runtime.isTargetInRange(autoEntry.spell, autoTargetId) then
-                        if runtime.buffPullHoldNote and not runtime.prepareRebuffApproach(autoEntry.name) then return end
+                        if runtime.buffPullHoldNote then
+                            if not runtime.preflightRebuffRecipient(autoEntry, autoTargetId, autoEntry.spell or autoEntry.name) then return end
+                            if not runtime.prepareRebuffApproach(autoEntry.name) then return end
+                        end
                         runtime.fireAA(autoEntry.name, autoEntry, autoTargetId)
                     end
                     return
@@ -27810,7 +27854,10 @@ function runtime.processDowntimeBuffing(recoveryOnly)
             end
 
             if not isScribed(spellName) or not runtime.getSpellBookSlot(spellName) then return end
-            if candidate.when == 'missing buff' and candidate.cls ~= 'Brd' and runtime.buffPullHoldNote and not runtime.prepareRebuffApproach(candidate.spell) then return end
+            if candidate.when == 'missing buff' and candidate.cls ~= 'Brd' and runtime.buffPullHoldNote then
+                if not runtime.preflightRebuffRecipient(candidate, candidateTargetId, spellName) then return end
+                if not runtime.prepareRebuffApproach(candidate.spell) then return end
+            end
             -- Needs to be swapped into targetGem
             if mq.TLO.Me.Sitting() or mq.TLO.Me.Ducking() then mq.cmd('/stand') end
             runtime.clearCursor()

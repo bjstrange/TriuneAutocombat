@@ -2,6 +2,8 @@
 
 ## 2027-01-02
 
+- **3.5-dev.100: Prevent inspection-only BoxNet Puller holds.** Verify the selected pet/group recipient before broadcasting a buff-recovery wait, rather than pausing the Puller before a live inspection can cancel the cast. Apply the same recipient preflight before off-bar memorization and optional long-duration AA recovery; restore the original target after inspection. Genuine missing buffs retain the approach and recovery hold. Live MacroQuest validation pending.
+
 - **3.5-dev.99: Prevent premature multiclass pet-buff recasts.** Protect each pet and actual spell effect for its expected duration plus casting time, even when incomplete pet snapshots disagree or the ordinary refresh threshold is longer than the remaining duration. Use a 60-second retry guard when duration is unavailable; preserve explicit failure and unambiguous fade handling. Track beneficial AA and clickie effects as well as gem casts, and resolve the same effect identity in pet selectors. Live MacroQuest validation pending.
 
 ---

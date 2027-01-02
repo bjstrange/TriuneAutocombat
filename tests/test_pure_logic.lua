@@ -5143,6 +5143,9 @@ do
     runtime.isClickieReady = real('isClickieReady')
     runtime.recordPetBuffEffect = noop -- covered in Suite 127
     runtime.useClickie = real('useClickie')
+    runtime.missingBuffRecipientType = real('missingBuffRecipientType')
+    runtime.verifyMissingBuffRecipient = real('verifyMissingBuffRecipient')
+    runtime.preflightRebuffRecipient = real('preflightRebuffRecipient')
     runtime.castGem = real('castGem')
     runtime.touchSpellRecord = real('touchSpellRecord')
     runtime.fireAA = real('fireAA')
@@ -23177,6 +23180,82 @@ do
     W.now=1100; W.status=true
     assert_true(R.petBuffStatus(42,'Haste',45),'Visible effect overrides nominal duration')
     assert_nil(R.petBuffCastHistory[43],'No accidental cast history shared across pets')
+end
+
+-- Suite 128: inspection-only pet buff candidates must not reserve the Puller.
+do
+    print('--- Suite 128: verify buff recipient before BoxNet hold ---')
+    local function val(v) return function() return v end end
+    local W = { target=90, active=true, holds=0, casts=0, mem=0, blocked=false, events={} }
+    local function event(n) W.events[#W.events+1]=n end
+    local R = { tickSerial=1, groupPetBuffIds={tick=1,ids={[42]=true}}, lastCast={} }
+    local C = {mode='Assist', running=true, buff_refresh_sec=45, downtime_buffing=true}
+    local g = {spell='Burnout V', cls='Mag', when='missing buff', target='F: Group Pets', pct=100, gem=1}
+    local function noop() end
+    local sp = setmetatable({Name=val('Burnout V'),Mana=val(0),Duration=val(600),CastTime=val(1000)},{__call=val(true)})
+    local E = {runtime=R,ctrl=C, loadout={gems={g}}, castTracker={isLockedOut=val(false)},
+        mq={TLO={Me={ID=val(1),Pet={ID=val(0)},Gem=val(sp),Sitting=val(false),Ducking=val(false),
+                CurrentMana=val(1000),PctMana=val(100),SpellReady=val(val(true)),Combat=val(false),Moving=val(false)},
+            Target={ID=function() return W.target end,BuffsPopulated=val(true)},
+            Window=function() return {Open=val(false)} end},
+            delay=noop,cmd=noop,cmdf=function(fmt,slot) if fmt=='/cast %d' then W.casts=W.casts+1; event('cast') end end},
+        os={clock=val(1000)}, isCombat=val(false), isFeignDeathAbility=val(false), isSitting=val(false),
+        isDucking=val(false), isSpawnMyPet=val(false), isAnyPet=val(false), isSpawnAlive=val(true),
+        hasSpellReagents=val(true), bardKeepSinging=val(false), isHostileTarget=val(false),
+        isTargetRequiredSpell=val(true), isGemMatching=val(true), isScribed=val(true),
+        isCasting=val(false),isCastingOrStarting=val(false),isMoveActive=val(false),
+        castThroughHostileTarget=val(false), clearCursor=noop, baseTok=function(t) return (t or ''):gsub('^F: ','') end,
+        buffActive=val(false) -- stale untargeted read says the buff is missing
+    }
+    R.isManualGem,R.rebuffSuppressed,R.isHealAction,R.burnActive,R.isMaintainableHoT=val(false),val(false),val(false),val(false),val(false)
+    R.findEntryGem=val(1)
+    R.isTargetInRange=val(true)
+    R.keepEntryTarget,R.keepCastingTarget,R.isRedirectableHeal=val(false),val(false),val(false)
+    R.isOrderedGroupBuffRecipient=val(false)
+    R.setTarget=function(id) W.target=id; event('target'); return true end
+    R.abortPendingCast=function(orig) W.target=orig; event('restore') end
+    R.restoreInstantTarget=function(orig) W.target=orig; event('restore') end
+    R.petBuffStatus=function() event('inspect'); return W.active end
+    R.buffPullHoldNote=function() end
+    R.prepareRebuffApproach=function() W.holds=W.holds+1; event('hold'); return not W.blocked end
+    R.stopMovementForCast,R.noteMezAttempt,R.queueMezLandedAnnouncement,R.announceBCA=noop,noop,noop,noop
+    R.buffPullHoldCast,R.queueTargetRestore,R.recordPetBuffEffect,R.touchSpellRecord=noop,noop,noop,noop
+    R.isDetrimentalAction=val(false)
+    R.entrySpellName=function(a) return a.spell end
+    R.actionSpell=val(sp)
+    R.tickPendingDowntimeReady,R.hasDowntimeAggroThreat=val(false),val(false)
+    R.findDowntimeGem=function() return g,42,1 end
+    R.findGemSlot=val(nil)
+    R.getSpellBookSlot=val(1)
+    R.hasSuppressionField,R.hasMissingPetTrigger=val(false),val(false)
+    R.clearCursor=noop
+    R.tryMem=function() W.mem=W.mem+1; event('mem'); return true end
+    for _,n in ipairs({'missingBuffRecipientType','verifyMissingBuffRecipient','preflightRebuffRecipient',
+        'castGem','processDowntimeBuffing'}) do R[n]=loadFunc(src,n,E) end
+    assert_eq(R.castGem(1,g,42),false,'Suite 128: visible active pet buff cancels cast')
+    assert_eq(W.holds,0,'Suite 128: inspection-only ready buff never sends hold')
+    assert_eq(W.casts,0,'Suite 128: active buff never casts')
+    assert_eq(W.target,90,'Suite 128: original target restored')
+    assert_eq(table.concat(W.events,','),'target,inspect,restore','Suite 128: inspect before any hold')
+    W.events={}
+    R.processDowntimeBuffing()
+    assert_eq(W.holds,0,'Suite 128: active off-bar buff never sends hold')
+    assert_eq(W.mem,0,'Suite 128: active pet buff does not swap gem')
+    assert_eq(W.target,90,'Suite 128: off-bar inspection restores original target')
+    W.active=false; W.events={}
+    R.processDowntimeBuffing()
+    assert_eq(W.holds,1,'Suite 128: genuine missing off-bar buff requests hold')
+    assert_eq(W.mem,1,'Suite 128: genuine missing off-bar buff memorizes')
+    assert_eq(table.concat(W.events,','),'target,inspect,restore,hold,mem','Suite 128: verification precedes hold and memorization')
+    R.pendingDowntimeReady=nil; W.events={}
+    W.blocked=true
+    assert_eq(R.castGem(1,g,42),false,'Suite 128: approach may defer a genuine cast')
+    assert_eq(W.target,90,'Suite 128: deferred approach restores target')
+    assert_eq(W.casts,0,'Suite 128: deferred approach never fires')
+    W.blocked=false; W.events={}
+    assert_true(R.castGem(1,g,42),'Suite 128: genuine missing ready buff casts')
+    assert_eq(W.casts,1,'Suite 128: spell command sent once')
+    assert_eq(table.concat(W.events,','),'target,inspect,hold,cast','Suite 128: verification precedes hold and actual cast')
 end
 
 print(string.format('\n=== Results: %d passed, %d failed ===', pass, fail))
