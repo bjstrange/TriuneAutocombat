@@ -35,7 +35,7 @@ local mq                = require('mq')
 local ImGui             = require('ImGui')
 local scriptDir         = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "./"
 package.path            = scriptDir .. "?.lua;" .. package.path
-local VERSION           = '3.5-dev.98'
+local VERSION           = '3.5-dev.99'
 local open              = true
 -- Shared Begin wrapper for core and plugins using core.ImGui. Keep the
 -- original module untouched so unrelated Lua windows are not affected.
@@ -18708,16 +18708,36 @@ function runtime.petBuffKey(name)
     return 'name:' .. tostring(name or ''):lower()
 end
 
+-- Spell.Duration is a ticks object on MQ; only use a positive, plausible
+-- TotalSeconds value, otherwise use its numeric tick count. A returned zero
+-- must not overwrite a valid fallback.
+function runtime.petBuffDurationSec(sp, fallback)
+    local duration = tonumber(fallback) or 0
+    if duration < 0 or duration >= 2000000 then duration = 0 end
+    local seconds
+    pcall(function() seconds = tonumber(sp.Duration.TotalSeconds()) end)
+    if seconds and seconds > 0 and seconds < 2000000 then return seconds end
+    local ticks
+    pcall(function() ticks = tonumber(sp.Duration()) end)
+    if ticks and ticks > 0 and ticks < 333333 then return ticks * 6 end
+    return duration
+end
+
 function runtime.recordPetBuff(petId, spellName, durSec, castMs)
     if not petId or petId <= 0 or not spellName or spellName == '' then return end
     local duration = tonumber(durSec) or 0
+    if duration < 0 or duration >= 2000000 then duration = 0 end
     local now = os.time()
-    local grace = math.max(3, math.ceil((tonumber(castMs) or 0) / 1000) + 3)
+    local castSec = math.max(0, math.ceil((tonumber(castMs) or 0) / 1000))
+    local grace = castSec + 3
     runtime.petBuffCastHistory = runtime.petBuffCastHistory or {}
     local rec = runtime.petBuffCastHistory[petId] or {}
     local key = runtime.petBuffKey(spellName)
+    -- A missing/zero timer is common on this server. Avoid retrying every
+    -- three seconds when the effect landed but the client cannot expose it.
+    local holdSec = duration > 0 and duration or 60
     rec[key] = { name = spellName, pendingUntil = now + grace,
-        expiresAt = now + math.max(grace, duration), durationKnown = duration > 0 }
+        expiresAt = now + castSec + math.max(3, holdSec), durationKnown = duration > 0 }
     runtime.petBuffCastHistory[petId] = rec
     -- Make a cast visible in the Pets window without letting that cache
     -- determine whether the effect is active.
@@ -18739,7 +18759,70 @@ end
 
 function runtime.forgetPetBuffCast(petId, name)
     local records = runtime.petBuffCastHistory and runtime.petBuffCastHistory[petId]
-    if records and name then records[runtime.petBuffKey(name)] = nil end
+    if records and name then
+        local key = runtime.petBuffKey(name)
+        records[key] = nil
+        -- AA/clickie failure messages can identify the action rather than
+        -- the spell it applies. Match the recorded action name without
+        -- confusing two different class-qualified spell effects.
+        local lower = tostring(name):lower()
+        for k, rec in pairs(records) do
+            if rec.actionName and rec.actionName:lower() == lower then records[k] = nil end
+        end
+    end
+end
+
+-- The fade message identifies the recipient by name rather than spawn ID.
+-- Only end our own matching cast when that pet name is unambiguous.
+function runtime.petBuffFaded(name, petName)
+    local key = runtime.petBuffKey(name)
+    local wanted = tostring(petName or ''):lower():gsub('[.!%s]+$', '')
+    if wanted == '' then return end
+    local matchId
+    for _, id in ipairs(runtime.groupPetIds()) do
+        if isSpawnAlive(id) then
+            local clean, display
+            pcall(function()
+                local s = mq.TLO.Spawn(id)
+                clean = tostring(s.CleanName() or ''):lower()
+                display = tostring(s.DisplayName() or ''):lower()
+            end)
+            if clean == wanted or display == wanted then
+                if matchId then return end
+                matchId = id
+            end
+        end
+    end
+    local records = matchId and runtime.petBuffCastHistory and runtime.petBuffCastHistory[matchId]
+    if records and records[key] then
+        runtime.forgetPetBuffCast(matchId, name)
+        local observed = runtime.petBuffObservations and runtime.petBuffObservations[matchId]
+        if observed then observed[key] = nil end
+    end
+end
+
+mq.event('TriunePetBuffFade', 'Your #1# spell has worn off #2#', function(_, spell, pet)
+    runtime.petBuffFaded(spell, pet)
+end)
+
+-- Record the actual effect identity for every beneficial pet cast, including
+-- AAs and item clickies, not just the configured gem text.
+function runtime.recordPetBuffEffect(id, sp, castMs, actionName, fallbackDuration)
+    if not id or id <= 0 or id == mq.TLO.Me.ID() then return end
+    local myPetId = 0
+    pcall(function() myPetId = tonumber(mq.TLO.Me.Pet.ID()) or 0 end)
+    local listed = runtime.groupPetBuffIds and runtime.groupPetBuffIds.tick == runtime.tickSerial
+        and runtime.groupPetBuffIds.ids[id] == true
+    if not (listed or id == myPetId or isSpawnMyPet(id) or isAnyPet(id)) then return end
+    local name, beneficial
+    pcall(function()
+        beneficial = sp.Beneficial() == true
+        name = sp.Name()
+    end)
+    if not beneficial or not name or name == '' then return end
+    runtime.recordPetBuff(id, name, runtime.petBuffDurationSec(sp, fallbackDuration), castMs)
+    local rec = runtime.petBuffCastHistory[id][runtime.petBuffKey(name)]
+    rec.actionName = actionName
 end
 
 -- Pet.Buff(name) returns a slot; Pet.Buff(slot) returns a name. Pet.Duration
@@ -18813,7 +18896,13 @@ function runtime.petBuffStatus(petId, name, minSec)
     if observed == true then return remember(0) end
     local records = runtime.petBuffCastHistory and runtime.petBuffCastHistory[petId]
     local rec = records and records[key]
-    if rec and now < rec.pendingUntil then return true end
+    -- During the expected lifetime of our cast, a negative pet cache is not
+    -- proof that the buff wore off (even a populated Target may omit effects
+    -- on Triune). The normal downtime refresh slider is not a pet timer.
+    -- Explicit cast failures/fades invalidate the history; a newly observed
+    -- positive remains useful independently of that history.
+    if rec and now < rec.expiresAt then return true end
+    if rec then records[key] = nil end
     if observed == false and targeted then
         observations[key] = nil
         if records then records[key] = nil end
@@ -18855,12 +18944,6 @@ function runtime.petBuffStatus(petId, name, minSec)
     if observed == false then
         if records then records[key] = nil end
         return false
-    end
-    if rec then
-        -- Preserve the existing cast retry guard when we have no view.
-        -- Actual visible presence and verified missing data take precedence.
-        if now < rec.expiresAt and (minSec <= 0 or rec.expiresAt - now > minSec) then return true end
-        records[key] = nil
     end
     local stacks
     pcall(function()
@@ -18949,6 +19032,9 @@ local function buffActive(id, name, minSec)
         and runtime.groupPetBuffIds.ids[id] == true or false
     for _, petId in pairs(petState.myPets) do
         if petId == id then isPetId = true; break end
+    end
+    if not isPetId and runtime.petBuffCastHistory and runtime.petBuffCastHistory[id] then
+        isPetId = true
     end
     if not isPetId then
         local pc = runtime.petClassCache
@@ -21360,10 +21446,16 @@ function runtime.resolveTargetId(token, cls, when, spellName, pct, extra)
         id = runtime.lowestHpAlly(nil, true, true, spellName, extra)
     elseif b == 'Me, then Group' or b == 'Group, then Me' or b == 'Group + Pets' then
         id = runtime.anyGroupMemberId(token, when, pct, spellName, cls, extra)
-    elseif b == 'Pet' then
-        id = runtime.resolvePetTargetId(when, spellName, cls, pct)
-    elseif b == 'Group Pets' then
-        id = runtime.resolveGroupPetTargetId(when, spellName, pct)
+    elseif b == 'Pet' or b == 'Group Pets' then
+        local effectName = spellName
+        if when == 'missing buff' then
+            pcall(function() effectName = runtime.actionSpell(spellName, extra).Name() or spellName end)
+        end
+        if b == 'Pet' then
+            id = runtime.resolvePetTargetId(when, effectName, cls, pct)
+        else
+            id = runtime.resolveGroupPetTargetId(when, effectName, pct)
+        end
     elseif b == 'Current Target' then
         id = mq.TLO.Target.ID()
     elseif b == 'Assist Target' then
@@ -21991,21 +22083,9 @@ function runtime.castGem(i, g, id)
             runtime.npcSpellApplied[id][g.spell] = os.clock() + durSec
         end
 
-        local myPetId = 0
-        pcall(function() myPetId = mq.TLO.Me.Pet.ID() or 0 end)
-        local listedPet = runtime.groupPetBuffIds and runtime.groupPetBuffIds.tick == runtime.tickSerial
-            and runtime.groupPetBuffIds.ids[id] == true
-        if listedPet or (myPetId > 0 and id == myPetId) or isSpawnMyPet(id) or isAnyPet(id) then
-            local bene = false
-            pcall(function() bene = sp.Beneficial() end)
-            if bene then
-                local actualName, actualDuration, castMs = g.spell, durSec, 0
-                pcall(function() actualName = sp.Name() or g.spell end)
-                pcall(function() actualDuration = tonumber(sp.Duration.TotalSeconds()) or durSec end)
-                pcall(function() castMs = tonumber(sp.CastTime()) or 0 end)
-                runtime.recordPetBuff(id, actualName, actualDuration, castMs)
-            end
-        end
+        local castMs = 0
+        pcall(function() castMs = tonumber(sp.CastTime()) or 0 end)
+        runtime.recordPetBuffEffect(id, sp, castMs, g.spell, durSec)
     end
     if g.when == 'missing pet' or g.kind == 'pet' or ((g.trigger_join == 'And' or g.trigger_join == 'Or') and g.when2 == 'missing pet') then
         beginPetSummon(g.cls, runtime.entrySpellName(g))
@@ -22142,6 +22222,7 @@ function runtime.fireAA(name, a, id)
     runtime.queueMezLandedAnnouncement(a, name, id)
     runtime.announceBCA(a, name, id)
     mq.cmdf('/alt act %d', aaID)
+    if ok and sp then runtime.recordPetBuffEffect(id, sp, castMs, name) end
     if id and id > 0 then
         runtime.npcCastCounts = runtime.npcCastCounts or {}
         runtime.npcCastCounts[id] = runtime.npcCastCounts[id] or {}
@@ -22723,23 +22804,7 @@ runtime.useClickie = function(c, id)
         end
     end
 
-    local myPetId = 0
-    pcall(function() myPetId = mq.TLO.Me.Pet.ID() or 0 end)
-    local listedPet = runtime.groupPetBuffIds and runtime.groupPetBuffIds.tick == runtime.tickSerial
-        and runtime.groupPetBuffIds.ids[id] == true
-    if id and id > 0 and (listedPet or (myPetId > 0 and id == myPetId) or isSpawnMyPet(id) or isAnyPet(id)) then
-        local cSpell = (c.spell and c.spell ~= '' and c.spell) or effName
-        local durSec = 0
-        local bene = false
-        pcall(function()
-            local sp = mq.TLO.Spell(cSpell)
-            local d = sp.Duration() or 0
-            if d and tonumber(d) then durSec = math.floor(tonumber(d) * 6) end
-            bene = sp.Beneficial() == true
-        end)
-        -- detrimental clickies on a pet target were being cached as pet buffs
-        if bene then runtime.recordPetBuff(id, effectName, durSec, castMs) end
-    end
+    if sp then runtime.recordPetBuffEffect(id, sp, castMs, effName, dur * 6) end
 
     if orig ~= id and not keepHostile then
         if castMs > 0 then

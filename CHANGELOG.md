@@ -1,5 +1,11 @@
 # Triune AutoCombat Change Log
 
+## 2027-01-02
+
+- **3.5-dev.99: Prevent premature multiclass pet-buff recasts.** Protect each pet and actual spell effect for its expected duration plus casting time, even when incomplete pet snapshots disagree or the ordinary refresh threshold is longer than the remaining duration. Use a 60-second retry guard when duration is unavailable; preserve explicit failure and unambiguous fade handling. Track beneficial AA and clickie effects as well as gem casts, and resolve the same effect identity in pet selectors. Live MacroQuest validation pending.
+
+---
+
 ## 2027-01-01
 
 - **3.5-dev.94: Reduce pet targeting and share observed pet buffs.** Cache observed positive presence separately from cast history for 60 seconds; use exact pet and spell IDs, optional MQ2Pets v1.1 read-only TLO and owner-validated BoxNet heartbeat reports. Project Triune pet buff timers are not treated as proof of absence when the buff remains visible. Preserve the existing unknown-data cast guard and allow verified missing effects to recast. Clear observation cache on zone changes and prune expired/dead entries. Lua syntax and 20 simulated pet checks passed; native plugin build and live verification pending. 

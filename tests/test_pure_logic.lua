@@ -5141,6 +5141,7 @@ do
     runtime.clickieTargetContext = real('clickieTargetContext')
     runtime.findRecoveryPetClickie = real('findRecoveryPetClickie')
     runtime.isClickieReady = real('isClickieReady')
+    runtime.recordPetBuffEffect = noop -- covered in Suite 127
     runtime.useClickie = real('useClickie')
     runtime.castGem = real('castGem')
     runtime.touchSpellRecord = real('touchSpellRecord')
@@ -7186,11 +7187,12 @@ do
         end,
     } }
     local petState = { myPets = {}, cachedPetBuffs = {} }
-    local petEnv = { mq = petMq, petState = petState, cleanSpellName = loadFunc(src, 'cleanSpellName') }
-    local testRuntime = {
-        recordPetBuff = loadFunc(src, 'recordPetBuff', petEnv),
-        isPetBuffActive = loadFunc(src, 'isPetBuffActive', petEnv),
-    }
+    local testRuntime = { PET_BUFF_OBSERVATION_SEC = 60, groupBuffStatus = function() return nil end }
+    local petEnv = { mq = petMq, petState = petState, runtime = testRuntime,
+        isGemMatching = function(a, b) return a:lower() == b:lower() end }
+    for _, n in ipairs({'recordPetBuff', 'petBuffKey', 'primaryPetBuffStatus', 'petBuffStatus', 'isPetBuffActive'}) do
+        testRuntime[n] = loadFunc(src, n, petEnv)
+    end
 
     -- Test 1: Empty pet buffs returns false
     mockMePetBuffs = {}
@@ -7208,7 +7210,7 @@ do
     assert_true(testRuntime.isPetBuffActive(100, 'Burnout IV', 60), '1800s remaining > 60s minSec returns true')
     -- Buff has 30s remaining (30000ms), minSec = 60 -> false (needs refresh)
     mockMePetDurations = { [1] = 30000 }
-    assert_eq(not not testRuntime.isPetBuffActive(100, 'Burnout IV', 60), false, '30s remaining <= 60s minSec returns false (needs refresh)')
+    assert_true(testRuntime.isPetBuffActive(100, 'Burnout IV', 60), 'Visible pet buff ignores standard refresh threshold')
     -- When minSec = 0, even 30s remaining returns true
     assert_true(testRuntime.isPetBuffActive(100, 'Burnout IV', 0), '30s remaining with minSec=0 returns true')
 
@@ -7221,7 +7223,7 @@ do
     -- Test 5: Cache recording & verification for secondary pets
     testRuntime.recordPetBuff(200, 'Spirit of Wolf', 1200)
     assert_true(testRuntime.isPetBuffActive(200, 'Spirit of Wolf', 0), 'Secondary pet buff found in cachedPetBuffs')
-    assert_eq(not not testRuntime.isPetBuffActive(200, 'Spirit of Wolf', 1500), false, 'Secondary pet buff duration expired/below minSec')
+    assert_true(testRuntime.isPetBuffActive(200, 'Spirit of Wolf', 1500), 'Secondary pet cast history ignores standard refresh threshold')
     assert_eq(not not testRuntime.isPetBuffActive(200, 'Haste', 0), false, 'Different buff on secondary pet returns false')
 
     -- Test 6: Missing buff condition with invalid/dead target
@@ -22951,6 +22953,7 @@ do
     orb.enabled, world.item = true, false
     assert_nil(R.findRecoveryPetClickie(), 'Suite 123: missing item cannot be selected')
     world.item = true
+    R.recordPetBuffEffect = function() end -- pet summon self cast; covered in Suite 127
     assert_true(R.useClickie(orb, 1), 'Suite 123: ready missing pet activates clickie')
     assert_eq(world.command, '/useitem "Orb of Mastery (Legendary)"', 'Suite 123: exact item is used')
     assert_eq(world.summonClass, 'Mag', 'Suite 123: summon tracker gets mage class')
@@ -23116,6 +23119,64 @@ do
     assert_eq(R.sendPullerPetAttack(93), false, 'Suite 126: no attack while paused')
     C.running, R.passiveMode = true, true
     assert_eq(R.sendPullerPetAttack(93), false, 'Suite 126: no attack in Passive mode')
+end
+
+-- Suite 127: pet cast history survives incomplete or contradictory snapshots.
+do
+    print('--- Suite 127: multiclass pet buff recast protection ---')
+    local function val(v) return function() return v end end
+    local W = { now = 1000, targeted = true, status = false, names = {[42]='Beastpet',[43]='Mag pet'} }
+    local R = { PET_BUFF_OBSERVATION_SEC = 60, tickSerial = 1 }
+    local P = { cachedPetBuffs = {} }
+    local E = { runtime = R, petState = P, os = {time=function() return W.now end,clock=function() return W.now end},
+        isSpawnAlive = val(true), isAnyPet = val(false), isSpawnMyPet = val(false),
+        mq = { TLO = { Me = { ID = val(1), Pet = { ID = val(0) } },
+            Target = {ID=function() return W.targeted and 42 or 0 end, BuffsPopulated=val(true)},
+            Spell = function(n) return {ID=val(({Haste=11, Burnout=12})[n] or 0)} end,
+            Spawn=function(id) return {CleanName=val(W.names[id]),DisplayName=val(W.names[id]),Master={CleanName=val('Owner')}} end,
+        } } }
+    R.groupBuffStatus = function() return W.status end
+    R.boxnetApi = function() return {peerPetBuffs=function() return {buffs={},complete=true},0 end} end
+    R.groupPetIds=val({42,43})
+    R.groupPetBuffIds = {tick=1,ids={[42]=true,[43]=true}}
+    for _, n in ipairs({'petBuffKey','petBuffDurationSec','recordPetBuff','recordPetBuffEffect',
+        'forgetPetBuffCast','petBuffStatus','petBuffFaded'}) do R[n] = loadFunc(src,n,E) end
+    local function spell(name,seconds,ticks)
+        return {Name=val(name),Beneficial=val(true),Duration=setmetatable({TotalSeconds=val(seconds)},{__call=val(ticks)})}
+    end
+    assert_eq(R.petBuffDurationSec(spell('Haste',0,5),60),30,'Ticks used if seconds are zero')
+    assert_eq(R.petBuffDurationSec(spell('Haste',0,0),60),60,'Positive fallback not overwritten')
+    R.recordPetBuffEffect(42,spell('Haste',30,5),2000,'Haste (Enc)')
+    assert_eq(R.petBuffCastHistory[42]['id:11'].expiresAt,1032,'Cast time plus duration')
+    W.now = 1006
+    assert_true(R.petBuffStatus(42,'Haste',45),'Populated target negative cannot erase recent cast')
+    W.targeted=false
+    assert_true(R.petBuffStatus(42,'Haste',45),'Peer negative cannot erase recent cast')
+    assert_eq(R.petBuffStatus(43,'Haste',45),false,'Different pet unaffected')
+    assert_eq(R.petBuffStatus(42,'Burnout',45),false,'Different class spell unaffected')
+    W.now=1031
+    assert_true(R.petBuffStatus(42,'Haste',45),'No premature refresh near expected end')
+    W.now=1032
+    assert_eq(R.petBuffStatus(42,'Haste',45),false,'Expired cast can recast')
+    R.recordPetBuffEffect(42,spell('Burnout',0,0),0,'Burnout AA')
+    W.now=1091
+    assert_true(R.petBuffStatus(42,'Burnout',45),'Unknown duration protected for 60 seconds')
+    W.now=1092
+    assert_eq(R.petBuffStatus(42,'Burnout',45),false,'Unknown duration guard expires')
+    R.recordPetBuffEffect(42,spell('Burnout',90,15),0,'Burnout AA')
+    R.forgetPetBuffCast(42,'Burnout AA')
+    assert_eq(R.petBuffStatus(42,'Burnout',45),false,'Failure by action name releases matching effect')
+    R.recordPetBuffEffect(42,spell('Haste',90,15),0,'Haste (Enc)')
+    W.names[43]='Beastpet'
+    R.petBuffFaded('Haste','Beastpet')
+    assert_true(R.petBuffStatus(42,'Haste',45),'Ambiguous pet fade does not release history')
+    W.names[43]='Mag pet'
+    R.petBuffFaded('Haste','Beastpet')
+    assert_eq(R.petBuffStatus(42,'Haste',45),false,'Unambiguous fade releases history')
+    R.recordPetBuffEffect(42,spell('Haste',6,1),0,'Haste (Enc)')
+    W.now=1100; W.status=true
+    assert_true(R.petBuffStatus(42,'Haste',45),'Visible effect overrides nominal duration')
+    assert_nil(R.petBuffCastHistory[43],'No accidental cast history shared across pets')
 end
 
 print(string.format('\n=== Results: %d passed, %d failed ===', pass, fail))
